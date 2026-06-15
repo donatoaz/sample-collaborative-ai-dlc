@@ -38,6 +38,7 @@
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "cmdk": "^1.1.1",
+    "date-fns": "^4.4.0",
     "lib0": "^0.2.117",
     "lucide-react": "^0.577.0",
     "react": "^19.2.7",
