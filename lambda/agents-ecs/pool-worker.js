@@ -52,6 +52,13 @@ const { getDriver, discoverInstalledDrivers } = require('./drivers');
 let availableClis = []; // populated by main() at startup
 let cliAuthErrors = {}; // populated by main() at startup
 
+// Workspace root for cloning/building. Hard-coded to /workspace under the ECS
+// pool; the AgentCore runtime sets AGENT_WORKSPACE_DIR=/mnt/workspace (managed
+// session storage). Default preserves the existing ECS behavior. Used only for
+// filesystem operations — the agent-facing prompt text still cites /workspace
+// literally to describe the container layout.
+const WORKSPACE_DIR = process.env.AGENT_WORKSPACE_DIR || '/workspace';
+
 // Prevent unhandled exceptions/rejections from killing the ECS task.
 // Each pool worker is a long-lived ECS task; a crash wastes the entire container.
 process.on('uncaughtException', (err) => {
@@ -304,7 +311,7 @@ async function writeScopedRules(rulesDir, projectId, taskId) {
 // After platform rules, project- and task-level scoped rules are written by
 // writeScopedRules() into the same rules directory.
 async function fetchSteeringFiles(phase, agentCli, projectId, taskId) {
-  const workspaceDir = '/workspace';
+  const workspaceDir = WORKSPACE_DIR;
 
   // Construction orchestrator should NOT load steering files — it only dispatches sub-agents
   // Bugfix agents are general-purpose and don't follow the AI-DLC workflow
@@ -382,23 +389,25 @@ async function fetchSteeringFiles(phase, agentCli, projectId, taskId) {
 
 // Setup workspace for a job (git clone, steering files)
 async function setupWorkspace(job) {
-  execSync('rm -rf /workspace/* /workspace/.* 2>/dev/null || true', { stdio: 'ignore' });
-  execSync('mkdir -p /workspace', { stdio: 'ignore' });
+  execSync(`rm -rf ${WORKSPACE_DIR}/* ${WORKSPACE_DIR}/.* 2>/dev/null || true`, {
+    stdio: 'ignore',
+  });
+  execSync(`mkdir -p ${WORKSPACE_DIR}`, { stdio: 'ignore' });
 
   // Determine workspace layout: multi-repo (N>1) vs single-repo (N≤1, backward compat)
   const repos = job.gitRepos && job.gitRepos.length > 1 ? job.gitRepos : null;
   const isMultiRepo = !!repos;
 
   if (isMultiRepo) {
-    // Multi-repo: clone each into /workspace/{owner}/{repo}/
+    // Multi-repo: clone each into <workspace>/{owner}/{repo}/
     for (const repo of repos) {
-      const repoName = repo.url; // "owner/repo" → nested dir /workspace/owner/repo
-      const repoDir = `/workspace/${repoName}`;
+      const repoName = repo.url; // "owner/repo" → nested dir <workspace>/owner/repo
+      const repoDir = `${WORKSPACE_DIR}/${repoName}`;
       cloneAndSetupBranch(job, repo.url, repoDir);
     }
   } else if (job.gitRepo) {
-    // Single-repo: clone into /workspace/ (backward compatible)
-    cloneAndSetupBranch(job, job.gitRepo, '/workspace');
+    // Single-repo: clone into <workspace>/ (backward compatible)
+    cloneAndSetupBranch(job, job.gitRepo, WORKSPACE_DIR);
   }
 
   const phase = (job.agentType || 'inception').toLowerCase();
@@ -409,7 +418,7 @@ async function setupWorkspace(job) {
   // This must run AFTER cloning so it overwrites whatever the repo ships.
   const activeDriver = getDriver(job.agentCli);
   if (typeof activeDriver.writeProjectConfig === 'function') {
-    activeDriver.writeProjectConfig('/workspace', {
+    activeDriver.writeProjectConfig(WORKSPACE_DIR, {
       ...process.env,
       AGENT_MODEL: job.agentModel || '',
     });
@@ -419,18 +428,18 @@ async function setupWorkspace(job) {
   // relative to the git root (not cwd) still find them when the agent cd's in.
   if (isMultiRepo) {
     const steeringDirs = ['.kiro', '.claude', '.opencode'].filter((d) =>
-      fs.existsSync(`/workspace/${d}`),
+      fs.existsSync(`${WORKSPACE_DIR}/${d}`),
     );
     for (const repo of repos) {
-      const repoDir = `/workspace/${repo.url}`;
+      const repoDir = `${WORKSPACE_DIR}/${repo.url}`;
       for (const dir of steeringDirs) {
         const target = `${repoDir}/${dir}`;
         if (!fs.existsSync(target)) {
           try {
-            fs.symlinkSync(`/workspace/${dir}`, target, 'dir');
+            fs.symlinkSync(`${WORKSPACE_DIR}/${dir}`, target, 'dir');
           } catch {
             // Fallback: copy if symlink fails (some filesystems)
-            execSync(`cp -r "/workspace/${dir}" "${target}"`, { stdio: 'ignore' });
+            execSync(`cp -r "${WORKSPACE_DIR}/${dir}" "${target}"`, { stdio: 'ignore' });
           }
         }
       }
@@ -1130,16 +1139,16 @@ Begin by examining the codebase and implementing the requested fixes.
 /**
  * Resolve the repo URL (owner/repo) for a given workspace directory.
  * In single-repo mode, returns job.gitRepo.
- * In multi-repo mode, derives owner/repo from the path relative to /workspace.
+ * In multi-repo mode, derives owner/repo from the path relative to the workspace root.
  */
 function getRepoUrlForDir(job, workDir) {
   if (!job.gitRepos || job.gitRepos.length <= 1) return job.gitRepo || '';
-  const relative = path.relative('/workspace', workDir); // "owner/repo"
+  const relative = path.relative(WORKSPACE_DIR, workDir); // "owner/repo"
   const match = job.gitRepos.find((r) => r.url === relative);
   return match ? match.url : job.gitRepo || '';
 }
 
-function pushBranchWithRetry(job, branch, maxRetries = 3, workDir = '/workspace') {
+function pushBranchWithRetry(job, branch, maxRetries = 3, workDir = WORKSPACE_DIR) {
   // Returns: true (pushed OK) | false (real push failure after retries) | 'empty' (no commits — expected no-op)
   // Re-inject token into remote URL for push authentication.
   const auth = job.gitToken ? `x-access-token:${job.gitToken}@` : '';
@@ -1320,11 +1329,15 @@ function runAcpSession(job) {
     const phase = (job.agentType || 'inception').toLowerCase();
     // Workspace-relative rules dir for the active driver, used in the prompt
     // (e.g. ".kiro/steering" / ".claude/rules" / ".opencode/rules").
-    const rulesDir = path.relative('/workspace', getDriver(job.agentCli).getRulesDir('/workspace'));
+    const rulesDir = path.relative(
+      WORKSPACE_DIR,
+      getDriver(job.agentCli).getRulesDir(WORKSPACE_DIR),
+    );
     const prompt = buildPrompt(job, rulesDir);
 
     const childEnv = {
       ...process.env,
+      AGENT_WORKSPACE_DIR: WORKSPACE_DIR,
       AGENT_CLI: job.agentCli,
       EXECUTION_ID: job.executionId,
       PROJECT_ID: job.projectId,
@@ -1350,7 +1363,7 @@ function runAcpSession(job) {
     );
 
     const child = spawn('node', ['/opt/acp-client/acp-client.js'], {
-      cwd: '/workspace',
+      cwd: WORKSPACE_DIR,
       env: childEnv,
       stdio: 'inherit',
     });
@@ -1381,7 +1394,7 @@ function runAcpSession(job) {
             let anyPushed = false;
             let anyRealFailure = false;
             for (const repo of job.gitRepos) {
-              const repoDir = `/workspace/${repo.url}`;
+              const repoDir = `${WORKSPACE_DIR}/${repo.url}`;
               if (!fs.existsSync(repoDir)) {
                 pushResults.push({ repository: repo.url, pushed: false, reason: 'dir_not_found' });
                 anyRealFailure = true;

@@ -22,6 +22,10 @@ const graph = require('./graph-ddb');
 const { getDriver } = require('./drivers');
 const AGENT_CLI = process.env.AGENT_CLI || 'kiro';
 const driver = getDriver(AGENT_CLI);
+// Workspace root. Hard-coded to /workspace under the ECS pool; the AgentCore
+// runtime sets AGENT_WORKSPACE_DIR=/mnt/workspace (managed session storage).
+// Default preserves the existing ECS behavior.
+const WORKSPACE_DIR = process.env.AGENT_WORKSPACE_DIR || '/workspace';
 const ACP_VERBOSE = process.env.ACP_VERBOSE === 'true';
 const DEFAULT_REQUEST_TIMEOUT_MS = parseInt(process.env.ACP_REQUEST_TIMEOUT_MS || '120000', 10);
 const REDACTED = '<redacted>';
@@ -833,7 +837,7 @@ async function runAcpMode() {
   console.log(`[acp] Spawning ${acpBin} ${acpArgs.join(' ')} (driver=${AGENT_CLI})...`);
   agentProc = spawn(acpBin, acpArgs, {
     stdio: ['pipe', 'pipe', 'pipe'],
-    cwd: '/workspace',
+    cwd: WORKSPACE_DIR,
     env: {
       ...process.env,
       // Driver-specific env vars (e.g. KIRO_LOG_LEVEL, ANTHROPIC_API_KEY)
@@ -977,7 +981,7 @@ async function runAcpMode() {
   console.log(
     '[acp] session/new payload (redacted):',
     JSON.stringify({
-      cwd: '/workspace',
+      cwd: WORKSPACE_DIR,
       mcpServers: mcpServers.map(redactMcpServerForLog),
     }),
   );
@@ -985,7 +989,7 @@ async function runAcpMode() {
   const session = await request(
     'session/new',
     {
-      cwd: '/workspace',
+      cwd: WORKSPACE_DIR,
       mcpServers,
     },
     { timeoutMs: parseInt(process.env.ACP_SESSION_NEW_TIMEOUT_MS || '180000', 10) },
