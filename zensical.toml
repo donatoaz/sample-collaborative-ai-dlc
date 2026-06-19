@@ -19,6 +19,7 @@ nav = [
     "concepts/construction.md",
     "concepts/review.md",
     "concepts/graph-store-migration.md",
+    "concepts/agent-compute-migration.md",
     "concepts/open-decisions.md",
   ] },
   { "Using the Platform" = [
