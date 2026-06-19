@@ -3,6 +3,7 @@ import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import { buildResponse } from '../shared/response.js';
 import { getNode, listNodes, addNode, updateNode, addEdge } from '../shared/graph-ddb.js';
+import { broadcastToSprintChannel } from '../shared/ws-fanout.js';
 
 // Multi-tenant partitioning (the Gremlin PartitionStrategy / GREMLIN_PARTITION)
 // is deferred — the DynamoDB graph store does not replicate it. See the graph
@@ -153,6 +154,14 @@ export const handler = async (event) => {
               )
               .catch((e) => console.error('DynamoDB sync failed:', e.message));
           }
+
+          // Server-origin reload hint: peers re-fetch the answered
+          // question. Replaces the client broadcast.
+          await broadcastToSprintChannel(sprintId, {
+            action: 'question.answered',
+            sprintId,
+            questionId,
+          });
         }
 
         // Save draft answer — persists collaborative draft WITHOUT triggering

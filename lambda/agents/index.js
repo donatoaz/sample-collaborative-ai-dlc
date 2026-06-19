@@ -29,6 +29,7 @@ const {
 const { buildResponse } = require('./shared/response');
 const { resolveGitToken } = require('./shared/git-token');
 const { validateMcpServersJson } = require('./shared/mcp-validator');
+const { broadcastToSprintChannel } = require('./shared/ws-fanout');
 const { normalizeCliModels, parseCliModels } = require('./shared/cli-models');
 
 // Multi-tenant partitioning (the Gremlin PartitionStrategy) is deferred — the
@@ -284,16 +285,24 @@ async function cleanupStaleWorkers() {
         console.log(
           `Cleaning up stale ${status} worker ${w.workerId} (last heartbeat ${now - w.lastHeartbeat}ms ago)`,
         );
-        // When cleaning up a stale busy worker with a sprint job, mark Sprint and AgentRun as failed
+        // When cleaning up a stale busy worker with a sprint job, mark Sprint and AgentRun as failed.
+        // Discussion assists never own the Sprint status — only their AgentRun is failed.
         if (status === 'busy' && w.job?.sprintId) {
+          const isDiscussionJob = (w.job.agentType || '').toLowerCase() === 'discussion';
           try {
             const completedAt = new Date().toISOString();
-            await updateNode({
-              label: 'Sprint',
-              id: w.job.sprintId,
-              properties: { current_agent_status: 'failed', agent_completed_at: completedAt },
-            });
+            // Discussion assists never own the Sprint status — skip the Sprint
+            // update for them, but still fail their AgentRun below.
+            if (!isDiscussionJob) {
+              await updateNode({
+                label: 'Sprint',
+                id: w.job.sprintId,
+                properties: { current_agent_status: 'failed', agent_completed_at: completedAt },
+              });
+            }
             if (w.job.executionId) {
+              // AgentRun is keyed by execution_id (a property, not the node id),
+              // so look it up via findNodes before updating.
               const runs = await findNodes({
                 label: 'AgentRun',
                 property: 'execution_id',
@@ -308,7 +317,7 @@ async function cleanupStaleWorkers() {
               }
             }
           } catch (e) {
-            console.error('Failed to update Neptune for stale worker:', e.message);
+            console.error('Failed to update the graph for stale worker:', e.message);
           }
         }
         if (w.taskArn)
@@ -680,6 +689,19 @@ exports.handler = async (event) => {
       const input = JSON.parse(body || '{}');
       const executionId = `exec-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
+      // Discussion assists run as a pool-worker phase with NO workspace —
+      // no git clone/branch/push, no repo validation, no git token, and most
+      // importantly NO Sprint current_* writes (assists must never hijack the
+      // sprint status shown on phase pages). The AgentRun vertex is the
+      // assist's only run-tracking record.
+      const isDiscussion = (input.phase || '').toLowerCase() === 'discussion';
+      if (isDiscussion && (!input.sprintId || !input.discussionId)) {
+        return response(400, {
+          error: 'Invalid discussion job',
+          message: 'phase=discussion requires sprintId and discussionId',
+        });
+      }
+
       let gitRepo = '',
         description = input.description || '',
         sprintPhase = '',
@@ -761,9 +783,14 @@ exports.handler = async (event) => {
         }
       }
 
-      // Look up user's GitHub token from git connections table
+      // Look up user's GitHub token from git connections table.
+      // Discussion assists have no repository — skip the git plumbing entirely.
       let gitToken = '';
-      if (userId && process.env.GIT_CONNECTIONS_TABLE) {
+      if (isDiscussion) {
+        gitRepo = '';
+        gitRepos = [];
+      }
+      if (!isDiscussion && userId && process.env.GIT_CONNECTIONS_TABLE) {
         try {
           const { Item } = await ddb.send(
             new GetCommand({
@@ -840,6 +867,12 @@ exports.handler = async (event) => {
         changeRequest: input.changeRequest || '',
         agentCli: projectAgentCli,
         agentModel: resolvedModel.model,
+        // Discussion-assist job fields — empty for other phases.
+        discussionId: input.discussionId || '',
+        command: input.command || '',
+        instruction: input.instruction || '',
+        requestedBy: input.requestedBy || userId || '',
+        requestedByName: input.requestedByName || '',
       };
 
       // Cleanup stale workers before looking for idle ones
@@ -953,63 +986,29 @@ exports.handler = async (event) => {
           }
           // Note: CONSTRUCTION and REVIEW phases are set via manual approval in the UI
 
-          await updateNode({ label: 'Sprint', id: input.sprintId, properties: sprintProps });
-
-          // When a construction-orchestrator re-run starts (run_number > 1), mark any
-          // existing Review nodes for this sprint as stale so the review phase creates fresh ones.
-          const isConstructionOrchestrator =
-            (job.agentType || '').toLowerCase() === 'construction-orchestrator';
-          if (isConstructionOrchestrator) {
-            try {
-              const reviews = await listNodes({ sprintId: input.sprintId, label: 'Review' });
-              for (const r of reviews.filter((x) => x.stale !== 'true')) {
-                await updateNode({
-                  label: 'Review',
-                  id: r.id,
-                  properties: { stale: 'true', stale_at: new Date().toISOString() },
-                });
-              }
-            } catch (staleErr) {
-              // Non-fatal: construction proceeds even if stale-marking fails, but
-              // log distinctly so a silent regression surfaces in CloudWatch
-              // instead of leaving reviews permanently un-stale.
-              console.error(
-                `[stale-review] Failed to mark Review nodes stale for sprint ${input.sprintId}:`,
-                staleErr,
-              );
-            }
-          }
-
-          // Compute run_number for this phase and create an AgentRun node.
-          // Only track top-level phase agents (not sub-agents like construction task workers).
-          const isTopLevelAgent = !input.taskId;
-          if (isTopLevelAgent) {
-            const normalizedPhase = (job.agentType || 'inception')
-              .toLowerCase()
-              .replace('construction-orchestrator', 'construction')
-              .replace(/^review.*/, 'review');
-            const phaseLabel = normalizedPhase.toUpperCase();
-
-            // Count existing AgentRun nodes for this sprint+phase to determine run_number
-            const runs = await listNodes({ sprintId: input.sprintId, label: 'AgentRun' });
-            const existing = runs.filter((r) => r.phase === phaseLabel).length;
-            const runNumber = existing + 1;
-            job.runNumber = runNumber;
-
-            const runId = `run-${input.sprintId}-${phaseLabel.toLowerCase()}-${runNumber}`;
+          if (isDiscussion) {
+            // Discussion assist: AgentRun only, keyed run-{executionId} —
+            // per-sprint {n} counters race across concurrent assists in
+            // different threads (locks are per discussion, not per sprint).
+            // NEVER touch Sprint current_* properties. The AgentRun and its
+            // HAS_AGENT_RUN edge are sprint-scoped, like every other AgentRun.
+            const runId = `run-${executionId}`;
             await addNode({
               scope: { sprintId: input.sprintId },
               label: 'AgentRun',
               id: runId,
               properties: {
-                phase: phaseLabel,
-                agent_type: job.agentType,
-                run_number: runNumber,
+                phase: 'DISCUSSION',
+                agent_type: 'discussion',
+                run_number: 1,
                 execution_id: executionId,
                 status: 'running',
                 started_at: new Date().toISOString(),
                 sprint_id: input.sprintId,
-                change_request: input.changeRequest || '',
+                discussion_id: input.discussionId,
+                command: input.command || '',
+                requested_by: input.requestedBy || userId || '',
+                requested_by_name: input.requestedByName || '',
               },
             });
             await addEdge({
@@ -1018,6 +1017,73 @@ exports.handler = async (event) => {
               from: { label: 'Sprint', id: input.sprintId },
               to: { label: 'AgentRun', id: runId },
             });
+          } else {
+            await updateNode({ label: 'Sprint', id: input.sprintId, properties: sprintProps });
+
+            // When a construction-orchestrator re-run starts (run_number > 1), mark any
+            // existing Review nodes for this sprint as stale so the review phase creates fresh ones.
+            const isConstructionOrchestrator =
+              (job.agentType || '').toLowerCase() === 'construction-orchestrator';
+            if (isConstructionOrchestrator) {
+              try {
+                const reviews = await listNodes({ sprintId: input.sprintId, label: 'Review' });
+                for (const r of reviews.filter((x) => x.stale !== 'true')) {
+                  await updateNode({
+                    label: 'Review',
+                    id: r.id,
+                    properties: { stale: 'true', stale_at: new Date().toISOString() },
+                  });
+                }
+              } catch (staleErr) {
+                // Non-fatal: construction proceeds even if stale-marking fails, but
+                // log distinctly so a silent regression surfaces in CloudWatch
+                // instead of leaving reviews permanently un-stale.
+                console.error(
+                  `[stale-review] Failed to mark Review nodes stale for sprint ${input.sprintId}:`,
+                  staleErr,
+                );
+              }
+            }
+
+            // Compute run_number for this phase and create an AgentRun node.
+            // Only track top-level phase agents (not sub-agents like construction task workers).
+            const isTopLevelAgent = !input.taskId;
+            if (isTopLevelAgent) {
+              const normalizedPhase = (job.agentType || 'inception')
+                .toLowerCase()
+                .replace('construction-orchestrator', 'construction')
+                .replace(/^review.*/, 'review');
+              const phaseLabel = normalizedPhase.toUpperCase();
+
+              // Count existing AgentRun nodes for this sprint+phase to determine run_number
+              const runs = await listNodes({ sprintId: input.sprintId, label: 'AgentRun' });
+              const existing = runs.filter((r) => r.phase === phaseLabel).length;
+              const runNumber = existing + 1;
+              job.runNumber = runNumber;
+
+              const runId = `run-${input.sprintId}-${phaseLabel.toLowerCase()}-${runNumber}`;
+              await addNode({
+                scope: { sprintId: input.sprintId },
+                label: 'AgentRun',
+                id: runId,
+                properties: {
+                  phase: phaseLabel,
+                  agent_type: job.agentType,
+                  run_number: runNumber,
+                  execution_id: executionId,
+                  status: 'running',
+                  started_at: new Date().toISOString(),
+                  sprint_id: input.sprintId,
+                  change_request: input.changeRequest || '',
+                },
+              });
+              await addEdge({
+                scope: { sprintId: input.sprintId },
+                edgeLabel: 'HAS_AGENT_RUN',
+                from: { label: 'Sprint', id: input.sprintId },
+                to: { label: 'AgentRun', id: runId },
+              });
+            }
           }
         } else {
           // Fallback: Store on Project node for backward compatibility
@@ -1291,6 +1357,17 @@ exports.handler = async (event) => {
           }),
         );
       }
+
+      // Server-origin reload hint: peers re-fetch the answered question.
+      // Replaces the client broadcast.
+      if (question.Item.sprintId) {
+        await broadcastToSprintChannel(question.Item.sprintId, {
+          action: 'question.answered',
+          sprintId: question.Item.sprintId,
+          questionId,
+        });
+      }
+
       return response(200, { success: true });
     }
 

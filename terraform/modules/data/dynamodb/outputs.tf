@@ -78,3 +78,19 @@ output "graph_table_arn" {
   description = "ARN of the graph table"
   value       = aws_dynamodb_table.graph.arn
 }
+
+output "discussion_locks_table_name" {
+  value = aws_dynamodb_table.discussion_locks.name
+}
+
+output "discussion_locks_table_arn" {
+  value = aws_dynamodb_table.discussion_locks.arn
+}
+
+output "discussion_read_state_table_name" {
+  value = aws_dynamodb_table.discussion_read_state.name
+}
+
+output "discussion_read_state_table_arn" {
+  value = aws_dynamodb_table.discussion_read_state.arn
+}

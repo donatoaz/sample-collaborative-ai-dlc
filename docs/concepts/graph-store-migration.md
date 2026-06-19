@@ -72,14 +72,19 @@ Node labels (from the MCP server whitelist):
 `Question`, `GeneralInfo`, `PullRequest`, `PRGroup`, `AgentRun`, plus `User`
 and `TimelineEvent` (created by REST Lambdas, outside the MCP whitelist), plus
 the project-owned `Repository`, `TrackerBinding`, and `Artifact` nodes (all
-project-scoped, created by REST Lambdas outside the MCP whitelist).
+project-scoped, created by REST Lambdas outside the MCP whitelist), plus the
+sprint-scoped `Discussion` and `DiscussionMessage` nodes (entity-anchored team
+chat, created by the `discussions` Lambda; absorbed from upstream).
 
 Edge labels: `HAS_SPRINT`, `CONTAINS`, `HAS_REVIEW`, `HAS_PR`, `HAS_PR_GROUP`,
 `GROUPS`, `BREAKS_INTO`, `IMPLEMENTED_BY`, `REVIEWS`, `VALIDATES`, `INFLUENCES`,
 `CARRIED_FROM`, `DEPENDS_ON`, `RELATES_TO`, `HAS_AGENT_RUN`, plus `HAS_MEMBER`
 (Project to User) and `HAS_TIMELINE_EVENT` (Sprint to TimelineEvent), plus the
 project-scoped `HAS_REPO` (Project to Repository), `HAS_TRACKER` (Project to
-TrackerBinding), and `HAS_ARTIFACT` (Project to Artifact).
+TrackerBinding), and `HAS_ARTIFACT` (Project to Artifact), plus the
+sprint-scoped `HAS_DISCUSSION` (Sprint to Discussion), `DISCUSSES` (Discussion
+to its anchored entity — Sprint|Question|Requirement|UserStory|Task|Review|
+GeneralInfo), and `HAS_MESSAGE` (Discussion to DiscussionMessage).
 
 Every artifact is anchored to a **scope**: sprint-contained artifacts carry a
 `sprint_id`; project-level nodes (`Sprint`, `User`, repos) and the `Project`
@@ -103,11 +108,12 @@ Scope assignment:
 
 - **Sprint-scoped** (`scopeId = SPRINT#<sprint_id>`): `Requirement`,
   `UserStory`, `Task`, `CodeFile`, `Review`, `Question`, `GeneralInfo`,
-  `PullRequest`, `PRGroup`, `AgentRun`, `TimelineEvent`, and every edge whose
-  semantics are internal to a sprint (`CONTAINS`, `BREAKS_INTO`,
-  `IMPLEMENTED_BY`, `DEPENDS_ON`, `REVIEWS`, `VALIDATES`, `INFLUENCES`,
-  `RELATES_TO`, `HAS_REVIEW`, `HAS_PR`, `HAS_PR_GROUP`, `GROUPS`,
-  `HAS_AGENT_RUN`, `HAS_TIMELINE_EVENT`).
+  `PullRequest`, `PRGroup`, `AgentRun`, `TimelineEvent`, `Discussion`,
+  `DiscussionMessage`, and every edge whose semantics are internal to a sprint
+  (`CONTAINS`, `BREAKS_INTO`, `IMPLEMENTED_BY`, `DEPENDS_ON`, `REVIEWS`,
+  `VALIDATES`, `INFLUENCES`, `RELATES_TO`, `HAS_REVIEW`, `HAS_PR`,
+  `HAS_PR_GROUP`, `GROUPS`, `HAS_AGENT_RUN`, `HAS_TIMELINE_EVENT`,
+  `HAS_DISCUSSION`, `DISCUSSES`, `HAS_MESSAGE`).
 - **Project-scoped** (`scopeId = PROJECT#<project_id>`): `Project`, `Sprint`,
   `User`, `Repository`, `TrackerBinding`, `Artifact`, and the cross-cutting
   edges `HAS_SPRINT`, `HAS_MEMBER`, `HAS_REPO`, `HAS_TRACKER`, `HAS_ARTIFACT`,

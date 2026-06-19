@@ -11,6 +11,7 @@ import {
   getNeighbors,
   getSprintGraph,
 } from '../shared/graph-ddb.js';
+import { broadcastToSprintChannel } from '../shared/ws-fanout.js';
 
 // Multi-tenant partitioning (the Gremlin PartitionStrategy / GREMLIN_PARTITION)
 // is deferred — the DynamoDB graph store does not replicate it. See the graph
@@ -263,14 +264,27 @@ export const handler = async (event) => {
         }
 
         const updated = await getNode({ label: 'Sprint', id: sprintId });
+
+        // Server-origin reload hint: peers re-fetch the sprint and navigate
+        // from the FETCHED phase — the payload deliberately carries no
+        // phase. Replaces the client broadcast.
+        if (data.phase) {
+          await broadcastToSprintChannel(sprintId, {
+            action: 'sprint.phaseChanged',
+            sprintId,
+          });
+        }
+
         return res(200, mapSprint(updated));
       }
 
       case 'DELETE': {
         // Drop sprint and all contained nodes. The sprint partition
         // (SPRINT#<sprintId>) holds every node CONTAINS/HAS_REVIEW/etc. anchored
-        // to the sprint, so deleting that partition's nodes reproduces the
-        // Gremlin union(out('CONTAINS'), out('HAS_REVIEW'), identity()).drop().
+        // to the sprint — including discussion threads and their messages
+        // (Discussion / DiscussionMessage) — so deleting that partition's nodes
+        // reproduces the Gremlin union(out('CONTAINS'), out('HAS_REVIEW'),
+        // out('HAS_DISCUSSION')..., identity()).drop() cascade delete.
         const { nodes } = await getSprintGraph({ sprintId });
         for (const node of nodes) {
           if (node.label === 'Sprint' && node.id === sprintId) continue;

@@ -20,13 +20,6 @@ const lambda = new LambdaClient({});
 
 const LOG_FILE = '/tmp/mcp-graph.log';
 const POLL_INTERVAL_MS = 3000;
-const _origErr = console.error.bind(console);
-console.error = (...args) => {
-  _origErr(...args);
-  try {
-    fs.appendFileSync(LOG_FILE, args.join(' ') + '\n');
-  } catch {}
-};
 
 const env = {
   projectId: process.env.PROJECT_ID,
@@ -143,6 +136,8 @@ const VALID_LABELS = [
   'PullRequest',
   'PRGroup',
   'AgentRun',
+  'Discussion',
+  'DiscussionMessage',
 ];
 const VALID_EDGES = [
   'HAS_SPRINT',
@@ -160,6 +155,9 @@ const VALID_EDGES = [
   'DEPENDS_ON',
   'RELATES_TO',
   'HAS_AGENT_RUN',
+  'HAS_DISCUSSION',
+  'DISCUSSES',
+  'HAS_MESSAGE',
 ];
 
 // --- MCP Server ---
@@ -182,7 +180,9 @@ const DATA_MODEL = `# Graph Data Model
 - GeneralInfo: id, type, title, content, sprint_id, created_at
 - PullRequest: id, pr_url, pr_number, branch, base_branch, repository (owner/repo), sprint_id, created_at, stale (true|false), stale_at, pr_state (open|closed|merged)
 - PRGroup: id, title, sprint_id, created_at — groups related PRs across multiple repos into a single logical unit
-- AgentRun: id, phase (INCEPTION|CONSTRUCTION|REVIEW), agent_type, run_number, prompt, execution_id, status (running|completed|failed), started_at, completed_at, sprint_id
+- AgentRun: id, phase (INCEPTION|CONSTRUCTION|REVIEW|DISCUSSION), agent_type, run_number, prompt, execution_id, status (running|completed|failed), started_at, completed_at, sprint_id — DISCUSSION runs are in-thread assists (discussion_id, command, requested_by, requested_by_name), not pipeline phases
+- Discussion: id, title (nullable), entity_type (sprint|inception|question|requirement|userstory|task|review|generalinfo), entity_id, entity_title, sprint_id, status (open|resolved), resolved_by, resolved_by_name, resolved_at, resolution_summary, outcome_message_id, created_at, created_by, created_by_name, last_message_at — team discussion thread anchored to a sprint entity. Resolution summaries represent TEAM DECISIONS.
+- DiscussionMessage: id, content (markdown), author_id, author_name, author_type (user|agent), command, requested_by, requested_by_name, mentions (JSON array of user subs), redacted, created_at, updated_at, discussion_id, sprint_id
 
 ## Edge Types
 - Project --HAS_SPRINT--> Sprint (1..*)
@@ -203,6 +203,9 @@ const DATA_MODEL = `# Graph Data Model
 - Requirement --CARRIED_FROM--> Requirement (0..1, cross-sprint lineage)
 - GeneralInfo --CARRIED_FROM--> GeneralInfo (0..1, cross-sprint knowledge carry-forward)
 - GeneralInfo --RELATES_TO--> Requirement|UserStory|Task (0..*, general info can relate to any artifact)
+- Sprint --HAS_DISCUSSION--> Discussion (0..*, structural scoping)
+- Discussion --DISCUSSES--> Sprint|Question|Requirement|UserStory|Task|Review|GeneralInfo (1, the anchored entity)
+- Discussion --HAS_MESSAGE--> DiscussionMessage (0..*)
 `;
 
 server.resource('data-model', 'graph://data-model', { mimeType: 'text/plain' }, async () => ({
@@ -257,10 +260,12 @@ Valid labels: ${VALID_LABELS.join(', ')}.`,
         return ok(nodes);
       }
       // All remaining labels (Requirement/UserStory/Task/CodeFile/Review/
-      // PullRequest/PRGroup/Question/GeneralInfo/AgentRun) are sprint-scoped, so
-      // they live in this sprint's partition under NODE#<label>#. Listing by
-      // label within the scope is equivalent to the old
-      // Sprint.out(CONTAINS|HAS_REVIEW|HAS_PR|HAS_PR_GROUP).hasLabel(label).
+      // PullRequest/PRGroup/Question/GeneralInfo/AgentRun/Discussion/
+      // DiscussionMessage) are sprint-scoped, so they live in this sprint's
+      // partition under NODE#<label>#. Listing by label within the scope is
+      // equivalent to the old
+      // Sprint.out(CONTAINS|HAS_REVIEW|HAS_PR|HAS_PR_GROUP|HAS_DISCUSSION
+      // [.out('HAS_MESSAGE')]).hasLabel(label).
       const nodes = await graph.listNodes({ sprintId: env.sprintId, label });
       return ok(nodes);
     } catch (e) {
@@ -269,7 +274,176 @@ Valid labels: ${VALID_LABELS.join(', ')}.`,
   },
 );
 
+server.tool(
+  'post_discussion_message',
+  `Post your final reply into a team discussion thread. ONLY available for discussion-assist runs — call it EXACTLY ONCE with your complete markdown answer as the last step of the assist.
+The message is persisted to the graph and broadcast live to the team.`,
+  {
+    discussionId: z.string().describe('The discussion thread id (from your assist instructions)'),
+    content: z.string().min(1).max(10_000).describe('The final reply, as markdown'),
+  },
+  async ({ discussionId, content }) => {
+    try {
+      const jobDiscussionId = process.env.DISCUSSION_ID || '';
+      if (!jobDiscussionId) {
+        return err('post_discussion_message is only available for discussion-assist runs');
+      }
+      if (discussionId !== jobDiscussionId) {
+        return err(
+          `This assist run may only post to discussion "${jobDiscussionId}" — got "${discussionId}"`,
+        );
+      }
+      const agentCli = process.env.AGENT_CLI || 'agent';
+      const now = new Date().toISOString();
+      const message = {
+        id: `dm-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+        content,
+        authorId: `agent:${agentCli}`,
+        authorName: `${agentCli} assistant`,
+        authorType: 'agent',
+        command: process.env.DISCUSSION_COMMAND || undefined,
+        requestedBy: process.env.DISCUSSION_REQUESTED_BY || undefined,
+        requestedByName: process.env.DISCUSSION_REQUESTED_BY_NAME || undefined,
+        mentions: [],
+        createdAt: now,
+        updatedAt: now,
+        discussionId,
+        sprintId: env.sprintId || '',
+      };
+
+      // Confirm the discussion thread exists (it is sprint-scoped) before
+      // writing the message + HAS_MESSAGE edge into the same sprint partition.
+      const discussion = await graph.getNode({ label: 'Discussion', id: discussionId });
+      if (!discussion) return err(`Discussion "${discussionId}" not found`);
+
+      await graph.addNode({
+        scope: { sprintId: env.sprintId },
+        label: 'DiscussionMessage',
+        id: message.id,
+        properties: {
+          content: message.content,
+          author_id: message.authorId,
+          author_name: message.authorName,
+          author_type: 'agent',
+          command: process.env.DISCUSSION_COMMAND || '',
+          requested_by: process.env.DISCUSSION_REQUESTED_BY || '',
+          requested_by_name: process.env.DISCUSSION_REQUESTED_BY_NAME || '',
+          mentions: '[]',
+          created_at: now,
+          updated_at: now,
+          discussion_id: discussionId,
+          sprint_id: env.sprintId || '',
+        },
+      });
+      await graph.addEdge({
+        scope: { sprintId: env.sprintId },
+        edgeLabel: 'HAS_MESSAGE',
+        from: { label: 'Discussion', id: discussionId },
+        to: { label: 'DiscussionMessage', id: message.id },
+      });
+      // Bump the thread's last_message_at (cardinality.single property update).
+      await graph.updateNode({
+        label: 'Discussion',
+        id: discussionId,
+        properties: { last_message_at: now },
+      });
+
+      // Marker for acp-client's fallback-post guard — proves the
+      // reply landed through the tool.
+      try {
+        fs.writeFileSync(`/tmp/discussion-posted-${process.env.EXECUTION_ID || ''}`, message.id);
+      } catch {
+        /* best-effort */
+      }
+
+      // Full-payload broadcast to the sprint channel: clients that
+      // missed every stream chunk still render the durable reply.
+      await broadcastToSprintChannel({
+        type: 'discussion.message',
+        executionId: process.env.EXECUTION_ID || undefined,
+        sprintId: env.sprintId || '',
+        discussionId,
+        message,
+      });
+
+      return ok({ posted: true, messageId: message.id });
+    } catch (e) {
+      return err(e.message);
+    }
+  },
+);
+
 // ─── TRAVERSE ───
+
+server.tool(
+  'get_discussions',
+  `Get the team discussion threads of the current sprint, each with its chronological messages and (when resolved) the resolution summary. Discussions are chat threads the human team attaches to sprint entities (questions, requirements, user stories, tasks, reviews, the sprint itself, ...).
+USE THIS for team context on entities you work on — resolution summaries represent TEAM DECISIONS and open threads show unresolved positions.
+Optionally filter to the thread(s) anchored on one entity via entityId.`,
+  {
+    entityId: z
+      .string()
+      .optional()
+      .describe('Optional: only threads anchored on this entity id (e.g. a Task or Question id)'),
+    limit: z
+      .number()
+      .int()
+      .min(1)
+      .max(100)
+      .default(20)
+      .describe('Max messages returned per thread (most recent first trimmed to oldest-first)'),
+  },
+  async ({ entityId, limit }) => {
+    try {
+      // Discussions are sprint-scoped (HAS_DISCUSSION from the Sprint) — list
+      // them in the sprint partition, optionally narrowing to one anchor entity.
+      let threads = await graph.listNodes({ sprintId: env.sprintId, label: 'Discussion' });
+      if (entityId) threads = threads.filter((d) => d.entity_id === entityId);
+
+      const sortKey = (m) => `${m.created_at}|${m.id}`;
+      const discussions = [];
+      for (const d of threads) {
+        // Each thread's messages hang off HAS_MESSAGE (Discussion -> Message).
+        const { nodes: rawMessages } = await graph.getNeighbors({
+          label: 'Discussion',
+          id: d.id,
+          direction: 'out',
+          edgeLabel: 'HAS_MESSAGE',
+        });
+        const messages = rawMessages.sort((a, b) => (sortKey(a) < sortKey(b) ? -1 : 1));
+        // Most recent `limit` messages, returned oldest-first. Redacted
+        // messages already carry replacement content only — the original
+        // is purged at redact time.
+        const trimmed = messages.slice(-limit).map((m) => ({
+          id: m.id,
+          content: m.content,
+          authorName: m.author_name,
+          authorType: m.author_type,
+          command: m.command || undefined,
+          redacted: m.redacted === 'true' || m.redacted === true || undefined,
+          createdAt: m.created_at,
+        }));
+        discussions.push({
+          id: d.id,
+          entityType: d.entity_type,
+          entityId: d.entity_id,
+          entityTitle: d.entity_title,
+          status: d.status,
+          resolutionSummary: d.resolution_summary || undefined,
+          outcomeMessageId: d.outcome_message_id || undefined,
+          createdByName: d.created_by_name,
+          lastMessageAt: d.last_message_at,
+          messageCount: messages.length,
+          messages: trimmed,
+        });
+      }
+      discussions.sort((a, b) => (a.lastMessageAt < b.lastMessageAt ? 1 : -1));
+      return ok(discussions);
+    } catch (e) {
+      return err(e.message);
+    }
+  },
+);
 
 server.tool(
   'get_neighbors',
@@ -321,12 +495,22 @@ dependency chain of the sprint at a glance.`,
 //  - drop the Sprint node itself (the old query started from the Sprint's
 //    children, never including the Sprint vertex);
 //  - drop the structural anchor edges (CONTAINS / HAS_REVIEW / HAS_PR /
-//    HAS_PR_GROUP), keeping only the semantic edges between contained nodes
-//    (BREAKS_INTO, IMPLEMENTED_BY, DEPENDS_ON, GROUPS, REVIEWS, VALIDATES, ...);
+//    HAS_PR_GROUP / HAS_DISCUSSION / HAS_MESSAGE), keeping only the semantic
+//    edges between contained nodes (BREAKS_INTO, IMPLEMENTED_BY, DEPENDS_ON,
+//    GROUPS, REVIEWS, VALIDATES, DISCUSSES, ...);
+//  - Discussion threads are part of the sprint graph (linked to their anchors
+//    by DISCUSSES); individual DiscussionMessage nodes are excluded — clutter.
 //  - reduce each edge to { source, target, label }.
-const STRUCTURAL_EDGES = ['CONTAINS', 'HAS_REVIEW', 'HAS_PR', 'HAS_PR_GROUP'];
+const STRUCTURAL_EDGES = [
+  'CONTAINS',
+  'HAS_REVIEW',
+  'HAS_PR',
+  'HAS_PR_GROUP',
+  'HAS_DISCUSSION',
+  'HAS_MESSAGE',
+];
 function buildSprintGraph({ nodes, edges }) {
-  const contained = nodes.filter((n) => n.label !== 'Sprint');
+  const contained = nodes.filter((n) => n.label !== 'Sprint' && n.label !== 'DiscussionMessage');
   const containedIds = new Set(contained.map((n) => n.id));
   const edgeList = edges
     .filter((e) => !STRUCTURAL_EDGES.includes(e.label))
@@ -639,8 +823,18 @@ async function broadcastEvent(type, data) {
     );
     const wsClient = new ApiGatewayManagementApiClient({ endpoint: env.websocketEndpoint });
     const payload = JSON.stringify({ type, ...data });
+    // Never target connections whose scope token has expired.
+    // Inline copy of shared/realtime-token.js#isTokenLive — the agents-ecs
+    // Docker build context cannot reach lambda/shared. Rows without tokenExp
+    // are pre-enforcement legacy rows (TTL ≤1h) — allow.
+    const nowMs = Date.now();
+    const liveItems = (conns.Items || []).filter((item) => {
+      const raw = item.tokenExp?.N;
+      const exp = Number(raw);
+      return !raw || !Number.isFinite(exp) || exp * 1000 > nowMs;
+    });
     await Promise.all(
-      (conns.Items || []).map((item) =>
+      liveItems.map((item) =>
         wsClient
           .send(
             new PostToConnectionCommand({
@@ -653,6 +847,46 @@ async function broadcastEvent(type, data) {
     );
   } catch (e) {
     console.error('Broadcast failed:', e.message);
+  }
+}
+
+// Sprint-channel variant of broadcastEvent — discussion events fan out to
+// `sprint:{sprintId}` connections (where the chat clients listen), not the
+// bare projectId channel. Same per-send token-liveness filter.
+async function broadcastToSprintChannel(payload) {
+  if (!env.sprintId) return;
+  try {
+    const ddbRaw = new DynamoDBClient({});
+    const conns = await ddbRaw.send(
+      new DDBRawQueryCommand({
+        TableName: env.connectionsTable,
+        IndexName: 'DocumentIdIndex',
+        KeyConditionExpression: 'documentId = :docId',
+        ExpressionAttributeValues: { ':docId': { S: `sprint:${env.sprintId}` } },
+      }),
+    );
+    const wsClient = new ApiGatewayManagementApiClient({ endpoint: env.websocketEndpoint });
+    const data = JSON.stringify(payload);
+    const nowMs = Date.now();
+    const liveItems = (conns.Items || []).filter((item) => {
+      const raw = item.tokenExp?.N;
+      const exp = Number(raw);
+      return !raw || !Number.isFinite(exp) || exp * 1000 > nowMs;
+    });
+    await Promise.all(
+      liveItems.map((item) =>
+        wsClient
+          .send(
+            new PostToConnectionCommand({
+              ConnectionId: item.connectionId.S,
+              Data: data,
+            }),
+          )
+          .catch(() => {}),
+      ),
+    );
+  } catch (e) {
+    console.error('Sprint-channel broadcast failed:', e.message);
   }
 }
 

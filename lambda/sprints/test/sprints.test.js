@@ -1,6 +1,12 @@
 import { beforeAll, beforeEach, afterAll, afterEach, describe, it, expect, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 
+// The fanout helper is mocked at module level — its internals are covered by
+// its consumers' own suites; here we only assert the sprints lambda EMITS the
+// server-origin phase-change hint.
+vi.mock('../../shared/ws-fanout.js', () => ({ broadcastToSprintChannel: vi.fn() }));
+const { broadcastToSprintChannel } = await import('../../shared/ws-fanout.js');
+
 const NOW = new Date('2026-05-28T00:00:00.000Z');
 
 // The handler delegates all graph access to ../shared/graph-ddb.js, mocked here
@@ -27,6 +33,7 @@ afterAll(() => {
 
 beforeEach(() => {
   graph.instance.reset();
+  vi.mocked(broadcastToSprintChannel).mockClear();
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(NOW);
 });
@@ -172,5 +179,93 @@ describe('GET /sprints/:id (backward compatibility)', () => {
     expect(fetched.tracker).toEqual(created.tracker);
     expect(fetched.issueNumber).toBe('7');
     expect(fetched.issueUrl).toBe('https://github.com/octo/repo/issues/7');
+  });
+});
+
+describe('DELETE /sprints/:id — discussion cascade', () => {
+  it('drops the sprint together with its discussions AND their messages', async () => {
+    const projectId = await seedProject();
+    const sprintId = await seedLegacySprint(projectId);
+    const sScope = `SPRINT#${sprintId}`;
+
+    // Sprint -HAS_DISCUSSION-> Discussion -HAS_MESSAGE-> DiscussionMessage,
+    // plus a CONTAINS artifact to confirm the existing cascade still works.
+    // Discussion, DiscussionMessage and Task all live in the sprint partition,
+    // so the DELETE handler (getSprintGraph + deleteNode) removes them all.
+    graph.instance.seedNode(sScope, 'Discussion', 'disc-cascade', { sprint_id: sprintId });
+    graph.instance.seedEdge(
+      sScope,
+      'HAS_DISCUSSION',
+      { label: 'Sprint', id: sprintId },
+      { label: 'Discussion', id: 'disc-cascade' },
+    );
+    graph.instance.seedEdge(
+      sScope,
+      'DISCUSSES',
+      { label: 'Discussion', id: 'disc-cascade' },
+      { label: 'Sprint', id: sprintId },
+    );
+    graph.instance.seedNode(sScope, 'DiscussionMessage', 'dm-cascade-msg00001', {
+      discussion_id: 'disc-cascade',
+    });
+    graph.instance.seedEdge(
+      sScope,
+      'HAS_MESSAGE',
+      { label: 'Discussion', id: 'disc-cascade' },
+      { label: 'DiscussionMessage', id: 'dm-cascade-msg00001' },
+    );
+    graph.instance.seedNode(sScope, 'Task', 'task-cascade', {});
+    graph.instance.seedEdge(
+      sScope,
+      'CONTAINS',
+      { label: 'Sprint', id: sprintId },
+      { label: 'Task', id: 'task-cascade' },
+    );
+
+    const res = await handler({ httpMethod: 'DELETE', pathParameters: { sprintId } });
+    expect(res.statusCode).toBe(204);
+
+    // Every one of this sprint's nodes — the Sprint, its discussion thread, the
+    // thread's messages, and contained artifacts — is gone.
+    expect(await graph.instance.getNode({ label: 'Sprint', id: sprintId })).toBeNull();
+    expect(await graph.instance.getNode({ label: 'Discussion', id: 'disc-cascade' })).toBeNull();
+    expect(
+      await graph.instance.getNode({ label: 'DiscussionMessage', id: 'dm-cascade-msg00001' }),
+    ).toBeNull();
+    expect(await graph.instance.getNode({ label: 'Task', id: 'task-cascade' })).toBeNull();
+  });
+});
+
+describe('server-origin sprint.phaseChanged fanout', () => {
+  it('emits the payload-blind reload hint on a phase update', async () => {
+    const projectId = await seedProject();
+    const sprintId = await seedLegacySprint(projectId);
+
+    const res = await handler({
+      httpMethod: 'PUT',
+      pathParameters: { sprintId },
+      body: JSON.stringify({ phase: 'CONSTRUCTION' }),
+    });
+    expect(res.statusCode).toBe(200);
+
+    // The hint deliberately carries NO phase — handlers re-fetch and act on
+    // server state only (payload-blind invariant).
+    expect(broadcastToSprintChannel).toHaveBeenCalledExactlyOnceWith(sprintId, {
+      action: 'sprint.phaseChanged',
+      sprintId,
+    });
+  });
+
+  it('does NOT emit on non-phase updates', async () => {
+    const projectId = await seedProject();
+    const sprintId = await seedLegacySprint(projectId);
+
+    const res = await handler({
+      httpMethod: 'PUT',
+      pathParameters: { sprintId },
+      body: JSON.stringify({ description: 'updated description' }),
+    });
+    expect(res.statusCode).toBe(200);
+    expect(broadcastToSprintChannel).not.toHaveBeenCalled();
   });
 });
