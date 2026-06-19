@@ -65,7 +65,11 @@ RUN cd /opt/acp-client && npm install --production
 ARG IMAGE_TAG=latest
 ENV IMAGE_TAG=${IMAGE_TAG}
 
-COPY agents-ecs/acp-client.js agents-ecs/pool-worker.js agents-ecs/branch-cleanup.js agents-ecs/construction-orchestrator-prompt.js /opt/acp-client/
+# acp-client.js and pool-worker.js also use the DynamoDB graph client, so a
+# second copy of graph-ddb.js is vendored as their sibling (mirrors the
+# mcp-server-graph copy above). Both vendored copies are kept byte-identical to
+# lambda/shared/graph-ddb.js by the drift-guard test (mcp-server-graph-packaging.test.js).
+COPY agents-ecs/acp-client.js agents-ecs/pool-worker.js agents-ecs/branch-cleanup.js agents-ecs/construction-orchestrator-prompt.js agents-ecs/graph-ddb.js /opt/acp-client/
 COPY agents-ecs/drivers/ /opt/acp-client/drivers/
 COPY shared/mcp-validator.js /opt/shared/mcp-validator.js
 

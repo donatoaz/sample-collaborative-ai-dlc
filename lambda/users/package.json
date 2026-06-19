@@ -1,11 +1,15 @@
 {
-  "name": "users-lambda",
+  "name": "users",
   "version": "1.0.0",
-  "dependencies": {
-    "@aws-sdk/credential-providers": "^3.1060.0",
-    "@smithy/config-resolver": "^4.5.6",
-    "@smithy/node-config-provider": "^3.0.0",
-    "gremlin": "^3.8.1",
-    "gremlin-aws-sigv4": "^3.6.1"
+  "private": true,
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "test": "vitest run --project=users",
+    "test:watch": "vitest --project=users",
+    "build": "esbuild index.js --bundle --platform=node --target=node24 --format=esm --external:@aws-sdk/* --banner:js=\"import{createRequire}from'node:module';const require=createRequire(import.meta.url);\" --outfile=.build/index.mjs",
+    "lint": "oxlint .",
+    "format": "oxfmt .",
+    "format:check": "oxfmt --check ."
   }
 }

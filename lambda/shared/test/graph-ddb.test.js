@@ -224,6 +224,62 @@ describe('graph-ddb client', () => {
     });
   });
 
+  describe('updateEdge', () => {
+    it('reads the forward item, merges properties, and re-puts both items', async () => {
+      ddbMock.on(GetCommand).resolves({
+        Item: edgeOutItem('PROJECT#p1', 'Project', 'p1', 'HAS_MEMBER', 'User', 'u1', {
+          role: 'member',
+        }),
+      });
+      ddbMock.on(BatchWriteCommand).resolves({});
+
+      await graph.updateEdge({
+        scope: { projectId: 'p1' },
+        edgeLabel: 'HAS_MEMBER',
+        from: { label: 'Project', id: 'p1' },
+        to: { label: 'User', id: 'u1' },
+        properties: { role: 'admin' },
+      });
+
+      // Located the forward edge item by key.
+      expect(lastInput(GetCommand).Key).toEqual({
+        scopeId: 'PROJECT#p1',
+        sortKey: 'EOUT#p1#HAS_MEMBER#u1',
+      });
+
+      const items = lastInput(BatchWriteCommand).RequestItems[TABLE].map((r) => r.PutRequest.Item);
+      expect(items).toHaveLength(2);
+
+      const forward = items.find((i) => i.sortKey.startsWith('EOUT#'));
+      const reverse = items.find((i) => i.sortKey.startsWith('EIN#'));
+
+      expect(forward.sortKey).toBe('EOUT#p1#HAS_MEMBER#u1');
+      expect(reverse.sortKey).toBe('EIN#u1#HAS_MEMBER#p1');
+      for (const item of [forward, reverse]) {
+        expect(item.scopeId).toBe('PROJECT#p1');
+        expect(item.edgeLabel).toBe('HAS_MEMBER');
+        expect(item.fromId).toBe('p1');
+        expect(item.toId).toBe('u1');
+        expect(item.fromLabel).toBe('Project');
+        expect(item.toLabel).toBe('User');
+        // overwritten property
+        expect(item.role).toBe('admin');
+      }
+    });
+
+    it('is a no-op when the edge does not exist', async () => {
+      ddbMock.on(GetCommand).resolves({});
+      await graph.updateEdge({
+        scope: { projectId: 'p1' },
+        edgeLabel: 'HAS_MEMBER',
+        from: { label: 'Project', id: 'p1' },
+        to: { label: 'User', id: 'missing' },
+        properties: { role: 'admin' },
+      });
+      expect(ddbMock.commandCalls(BatchWriteCommand)).toHaveLength(0);
+    });
+  });
+
   describe('updateNode', () => {
     it('locates scope via GSI1, then UpdateItem on the primary key', async () => {
       ddbMock
@@ -287,6 +343,86 @@ describe('graph-ddb client', () => {
       ddbMock.on(QueryCommand).resolves({ Items: [] });
       await graph.deleteNode({ label: 'Task', id: 'gone' });
       expect(ddbMock.commandCalls(DeleteCommand)).toHaveLength(0);
+    });
+  });
+
+  describe('deleteNodeWithEdges', () => {
+    it('deletes the node item then batch-deletes its incident EOUT/EIN edges', async () => {
+      // getRawNode (GSI1) locates the node + its scope.
+      ddbMock
+        .on(QueryCommand, {
+          IndexName: 'NodeByIdIndex',
+          ExpressionAttributeValues: { ':nk': 'Repository#repo1' },
+        })
+        .resolves({ Items: [nodeItem('PROJECT#p1', 'Repository', 'repo1')] });
+      // EOUT prefix query in the partition.
+      ddbMock
+        .on(QueryCommand, {
+          ExpressionAttributeValues: { ':s': 'PROJECT#p1', ':sk': 'EOUT#repo1#' },
+        })
+        .resolves({
+          Items: [edgeOutItem('PROJECT#p1', 'Repository', 'repo1', 'RELATES_TO', 'Artifact', 'a1')],
+        });
+      // EIN prefix query in the partition.
+      ddbMock
+        .on(QueryCommand, {
+          ExpressionAttributeValues: { ':s': 'PROJECT#p1', ':sk': 'EIN#repo1#' },
+        })
+        .resolves({
+          Items: [edgeInItem('PROJECT#p1', 'Project', 'p1', 'HAS_REPO', 'Repository', 'repo1')],
+        });
+      ddbMock.on(DeleteCommand).resolves({});
+      ddbMock.on(BatchWriteCommand).resolves({});
+
+      await graph.deleteNodeWithEdges({ label: 'Repository', id: 'repo1' });
+
+      // The node item is deleted by its primary key.
+      expect(lastInput(DeleteCommand).Key).toEqual({
+        scopeId: 'PROJECT#p1',
+        sortKey: 'NODE#Repository#repo1',
+      });
+
+      // Both incident edge items are deleted by their stored sortKeys.
+      const keys = lastInput(BatchWriteCommand).RequestItems[TABLE].map((r) => r.DeleteRequest.Key);
+      expect(keys).toEqual([
+        { scopeId: 'PROJECT#p1', sortKey: 'EOUT#repo1#RELATES_TO#a1' },
+        { scopeId: 'PROJECT#p1', sortKey: 'EIN#repo1#HAS_REPO#p1' },
+      ]);
+    });
+
+    it('is a no-op when the node is absent', async () => {
+      ddbMock.on(QueryCommand).resolves({ Items: [] });
+      await graph.deleteNodeWithEdges({ label: 'Repository', id: 'gone' });
+      expect(ddbMock.commandCalls(DeleteCommand)).toHaveLength(0);
+      expect(ddbMock.commandCalls(BatchWriteCommand)).toHaveLength(0);
+    });
+
+    it('does not BatchWrite when the node has no incident edges', async () => {
+      ddbMock
+        .on(QueryCommand, {
+          IndexName: 'NodeByIdIndex',
+          ExpressionAttributeValues: { ':nk': 'Repository#repo1' },
+        })
+        .resolves({ Items: [nodeItem('PROJECT#p1', 'Repository', 'repo1')] });
+      ddbMock
+        .on(QueryCommand, {
+          ExpressionAttributeValues: { ':s': 'PROJECT#p1', ':sk': 'EOUT#repo1#' },
+        })
+        .resolves({ Items: [] });
+      ddbMock
+        .on(QueryCommand, {
+          ExpressionAttributeValues: { ':s': 'PROJECT#p1', ':sk': 'EIN#repo1#' },
+        })
+        .resolves({ Items: [] });
+      ddbMock.on(DeleteCommand).resolves({});
+
+      await graph.deleteNodeWithEdges({ label: 'Repository', id: 'repo1' });
+
+      expect(lastInput(DeleteCommand).Key).toEqual({
+        scopeId: 'PROJECT#p1',
+        sortKey: 'NODE#Repository#repo1',
+      });
+      expect(ddbMock.commandCalls(BatchWriteCommand)).toHaveLength(0);
     });
   });
 

@@ -1,8 +1,6 @@
 import { beforeAll, beforeEach, afterAll, afterEach, describe, it, expect, vi } from 'vitest';
 import { mockClient } from 'aws-sdk-client-mock';
 import { randomUUID } from 'node:crypto';
-import gremlin from 'gremlin';
-import { PartitionStrategy } from 'gremlin/lib/process/traversal-strategy.js';
 import {
   DynamoDBDocumentClient,
   GetCommand,
@@ -22,12 +20,25 @@ import {
   PutSecretValueCommand,
 } from '@aws-sdk/client-secrets-manager';
 
+// Graph access is delegated to ../shared/graph-ddb.js, mocked here with the
+// in-memory adjacency-list fake (see test/graph-ddb-fake.js) — no Gremlin
+// testcontainer. The lambda's own DynamoDB client (git/tracker connections)
+// is still exercised via aws-sdk-client-mock below; the two are independent.
+const graph = vi.hoisted(() => {
+  return { instance: null };
+});
+
+vi.mock('../../shared/graph-ddb.js', async () => {
+  const { createGraphFake } = await import('../../../test/graph-ddb-fake.js');
+  graph.instance = createGraphFake();
+  return graph.instance.module;
+});
+
 const ddbMock = mockClient(DynamoDBDocumentClient);
 const ssmMock = mockClient(SSMClient);
 const secretsMock = mockClient(SecretsManagerClient);
 
 const NOW = new Date('2026-05-28T00:00:00.000Z');
-const PARTITION = `t-${randomUUID()}`;
 const GIT_TABLE = 'test-git-connections';
 const TRACKER_TABLE = 'test-tracker-connections';
 const PARAM_NAME = '/aidlc/dev/git-token/user-1';
@@ -43,11 +54,8 @@ const JIRA_SITE_HOST = 'acme.atlassian.net';
 
 let handler;
 let resetProviderCache;
-let conn;
-let g;
 
 beforeAll(async () => {
-  vi.stubEnv('GREMLIN_PARTITION', PARTITION);
   vi.stubEnv('AWS_PROFILE', undefined);
   vi.stubEnv('GIT_CONNECTIONS_TABLE', GIT_TABLE);
   vi.stubEnv('TRACKER_CONNECTIONS_TABLE', TRACKER_TABLE);
@@ -58,28 +66,16 @@ beforeAll(async () => {
   vi.stubEnv('JIRA_TOKEN_SSM_PREFIX', 'aidlc/dev/jira-token');
   ({ handler } = await import('../index.js'));
   ({ __resetCache: resetProviderCache } = await import('../providers/github-issues.js'));
-
-  const url = `ws://${process.env.NEPTUNE_ENDPOINT}:${process.env.GREMLIN_PORT}/gremlin`;
-  conn = new gremlin.driver.DriverRemoteConnection(url);
-  g = gremlin.process.AnonymousTraversalSource.traversal()
-    .withRemote(conn)
-    .withStrategies(
-      new PartitionStrategy({
-        partitionKey: '_partition',
-        writePartition: PARTITION,
-        readPartitions: [PARTITION],
-      }),
-    );
 });
 
-afterAll(async () => {
+afterAll(() => {
   vi.unstubAllEnvs();
-  await conn?.close();
 });
 
 let fetchMock;
 
 beforeEach(() => {
+  graph.instance.reset();
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(NOW);
   ddbMock.reset();
@@ -111,6 +107,20 @@ const claims = (sub = 'user-1') => ({
   requestContext: { authorizer: { claims: { sub, email: `${sub}@x` } } },
 });
 
+// Seed a project-scoped User node + HAS_MEMBER edge with the given role.
+const seedMembership = (projectId, userId, role) => {
+  const g = graph.instance;
+  const pScope = `PROJECT#${projectId}`;
+  g.seedNode(pScope, 'User', userId, { email: `${userId}@x` });
+  g.seedEdge(
+    pScope,
+    'HAS_MEMBER',
+    { label: 'Project', id: projectId },
+    { label: 'User', id: userId },
+    { role },
+  );
+};
+
 const seedProjectAndBinding = async ({
   gitRepo = 'acme/widgets',
   provider = 'github-issues',
@@ -119,73 +129,43 @@ const seedProjectAndBinding = async ({
   const projectId = randomUUID();
   const bindingId = randomUUID();
   const userId = 'user-1';
+  const g = graph.instance;
+  const pScope = `PROJECT#${projectId}`;
 
-  // User vertex
-  const userExists = await g.V().has('User', 'id', userId).hasNext();
-  if (!userExists) {
-    await g.addV('User').property('id', userId).property('email', `${userId}@x`).next();
-  }
-  // Project vertex
-  await g
-    .addV('Project')
-    .property('id', projectId)
-    .property('name', `P-${projectId.slice(0, 8)}`)
-    .property('git_provider', 'github')
-    .property('git_repo', gitRepo)
-    .property('agent_cli', 'kiro')
-    .property('issue_integration_enabled', 'true')
-    .property('created_at', NOW.toISOString())
-    .next();
-  // Owner edge
-  await g
-    .V()
-    .has('Project', 'id', projectId)
-    .addE('HAS_MEMBER')
-    .property('role', 'owner')
-    .to(gremlin.process.statics.V().has('User', 'id', userId))
-    .next();
-  // Binding
-  await g
-    .V()
-    .has('Project', 'id', projectId)
-    .as('p')
-    .addV('TrackerBinding')
-    .property('id', bindingId)
-    .property('provider', provider)
-    .property('instance', instance)
-    .property('external_project_key', gitRepo)
-    .property('display_name', gitRepo)
-    .property('created_at', NOW.toISOString())
-    .property('created_by', userId)
-    .as('b')
-    .addE('HAS_TRACKER')
-    .from_('p')
-    .to('b')
-    .next();
+  g.seedNode(pScope, 'Project', projectId, {
+    name: `P-${projectId.slice(0, 8)}`,
+    git_provider: 'github',
+    git_repo: gitRepo,
+    agent_cli: 'kiro',
+    issue_integration_enabled: 'true',
+    created_at: NOW.toISOString(),
+  });
+  seedMembership(projectId, userId, 'owner');
+  g.seedNode(pScope, 'TrackerBinding', bindingId, {
+    provider,
+    instance,
+    external_project_key: gitRepo,
+    display_name: gitRepo,
+    created_at: NOW.toISOString(),
+    created_by: userId,
+  });
+  g.seedEdge(
+    pScope,
+    'HAS_TRACKER',
+    { label: 'Project', id: projectId },
+    { label: 'TrackerBinding', id: bindingId },
+  );
   return { projectId, bindingId };
 };
 
 const seedProjectWithRole = async (role, { gitRepo = 'acme/widgets' } = {}) => {
   const projectId = randomUUID();
-  const userId = 'user-1';
-  const userExists = await g.V().has('User', 'id', userId).hasNext();
-  if (!userExists) {
-    await g.addV('User').property('id', userId).property('email', `${userId}@x`).next();
-  }
-  await g
-    .addV('Project')
-    .property('id', projectId)
-    .property('name', 'P')
-    .property('git_repo', gitRepo)
-    .property('created_at', NOW.toISOString())
-    .next();
-  await g
-    .V()
-    .has('Project', 'id', projectId)
-    .addE('HAS_MEMBER')
-    .property('role', role)
-    .to(gremlin.process.statics.V().has('User', 'id', userId))
-    .next();
+  graph.instance.seedNode(`PROJECT#${projectId}`, 'Project', projectId, {
+    name: 'P',
+    git_repo: gitRepo,
+    created_at: NOW.toISOString(),
+  });
+  seedMembership(projectId, 'user-1', role);
   return projectId;
 };
 
@@ -194,27 +174,14 @@ const seedProjectWithRole = async (role, { gitRepo = 'acme/widgets' } = {}) => {
 // legacy-github binding the trackers lambda surfaces (#194).
 const seedLegacyProject = async ({ gitRepo = 'acme/widgets' } = {}) => {
   const projectId = randomUUID();
-  const userId = 'user-1';
-  const userExists = await g.V().has('User', 'id', userId).hasNext();
-  if (!userExists) {
-    await g.addV('User').property('id', userId).property('email', `${userId}@x`).next();
-  }
-  await g
-    .addV('Project')
-    .property('id', projectId)
-    .property('name', 'P')
-    .property('git_provider', 'github')
-    .property('git_repo', gitRepo)
-    .property('issue_integration_enabled', 'true')
-    .property('created_at', NOW.toISOString())
-    .next();
-  await g
-    .V()
-    .has('Project', 'id', projectId)
-    .addE('HAS_MEMBER')
-    .property('role', 'owner')
-    .to(gremlin.process.statics.V().has('User', 'id', userId))
-    .next();
+  graph.instance.seedNode(`PROJECT#${projectId}`, 'Project', projectId, {
+    name: 'P',
+    git_provider: 'github',
+    git_repo: gitRepo,
+    issue_integration_enabled: 'true',
+    created_at: NOW.toISOString(),
+  });
+  seedMembership(projectId, 'user-1', 'owner');
   return projectId;
 };
 

@@ -1,19 +1,19 @@
-import gremlin from 'gremlin';
-import { PartitionStrategy } from 'gremlin/lib/process/traversal-strategy.js';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { fromNodeProviderChain } from '@aws-sdk/credential-providers';
-import { getUrlAndHeaders } from 'gremlin-aws-sigv4/lib/utils.js';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, GetCommand } from '@aws-sdk/lib-dynamodb';
 import { buildResponse } from '../shared/response.js';
 import { runTrackerMigration } from '../shared/tracker-migration.js';
+import { fetchProjectTrackers, fetchMembershipRole } from '../shared/trackers.js';
 import {
-  getVal,
-  projectTrackersFoldStep,
-  mapBinding,
-  fetchMembershipRole,
-} from '../shared/trackers.js';
+  getNode,
+  addNode,
+  updateNode,
+  getNeighbors,
+  hasMember,
+  addEdge,
+  deleteNodeWithEdges,
+} from '../shared/graph-ddb.js';
 import { validateMcpServersJson } from '../shared/mcp-validator.js';
 import { normalizeCliModels, parseCliModels } from '../shared/cli-models.js';
 import { S3Client, PutObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
@@ -21,10 +21,9 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 
 const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({}));
 
-const DriverRemoteConnection = gremlin.driver.DriverRemoteConnection;
-const traversal = gremlin.process.AnonymousTraversalSource.traversal;
-const __ = gremlin.process.statics;
-const { cardinality, P } = gremlin.process;
+// Multi-tenant partitioning (the Gremlin PartitionStrategy / GREMLIN_PARTITION)
+// is deferred — the DynamoDB graph store does not replicate it. See the graph
+// migration open-decisions doc (D7).
 
 // Synthetic-binding id for legacy projects (issue_integration_enabled='true'
 // but no HAS_TRACKER edge). Lets the frontend render the GitHub-issues panel
@@ -57,48 +56,35 @@ const withLegacyTracker = (project) => {
   return project;
 };
 
-const getConnection = async () => {
-  const host = process.env.NEPTUNE_ENDPOINT;
-  const port = process.env.GREMLIN_PORT ?? '8182';
-  const protocol = process.env.GREMLIN_PROTOCOL ?? 'wss';
-
-  const credentials = await fromNodeProviderChain()();
-  credentials.region = process.env.AWS_REGION ?? 'us-east-1';
-  const { url, headers } = getUrlAndHeaders(host, port, credentials, '/gremlin', protocol);
-  return new DriverRemoteConnection(url, { headers });
-};
-
 // ---------------------------------------------------------------------------
 // Repo helpers
 // ---------------------------------------------------------------------------
 
-// Fetch all Repository vertices linked to a project via HAS_REPO edges.
-const fetchRepos = async (g, projectId) => {
-  // Project + coalesce so defaults are applied in-query (no getVal/valueMap
-  // array-unwrapping). The driver still returns Map per row, so we marshal once.
-  const rows = await g
-    .V()
-    .has('Project', 'id', projectId)
-    .out('HAS_REPO')
-    .hasLabel('Repository')
-    // Stable ordering by add time so promotion-after-delete and any
-    // "first repo" fallback are deterministic across calls.
-    .order()
-    .by(__.coalesce(__.values('added_at'), __.constant('')))
-    .project('url', 'provider', 'role', 'detectedStack', 'addedAt')
-    .by('url')
-    .by(__.coalesce(__.values('provider'), __.constant('github')))
-    .by(__.coalesce(__.values('role'), __.constant('unknown')))
-    .by(__.coalesce(__.values('detected_stack'), __.constant('')))
-    .by(__.coalesce(__.values('added_at'), __.constant('')))
-    .toList();
-  return rows.map((r) => ({
-    url: r.get('url'),
-    provider: r.get('provider'),
-    role: r.get('role'),
-    detectedStack: r.get('detectedStack'),
-    addedAt: r.get('addedAt'),
-  }));
+// Fetch all Repository nodes linked to a project via HAS_REPO edges. The
+// Gremlin path applied field defaults + add-time ordering inside the
+// traversal; with graph-ddb we read the neighbour nodes and replicate both
+// app-side: coalesce defaults per field, then sort by added_at so
+// promotion-after-delete and any "first repo" fallback are deterministic.
+const fetchRepos = async (projectId) => {
+  const { nodes } = await getNeighbors({
+    label: 'Project',
+    id: projectId,
+    direction: 'out',
+    edgeLabel: 'HAS_REPO',
+  });
+  const repos = nodes
+    .filter((n) => n.label === 'Repository')
+    .map((n) => ({
+      url: n.url,
+      provider: n.provider || 'github',
+      role: n.role || 'unknown',
+      detectedStack: n.detected_stack || '',
+      addedAt: n.added_at || '',
+    }));
+  // Stable ordering by add time (empty added_at sorts first, matching the
+  // Gremlin coalesce-to-'' ordering). Tie-break on url for determinism.
+  repos.sort((a, b) => a.addedAt.localeCompare(b.addedAt) || a.url.localeCompare(b.url));
+  return repos;
 };
 
 // Backward-compat: derive the legacy `gitRepo` field from the repos list.
@@ -108,12 +94,26 @@ const derivePrimaryRepo = (repos, legacyGitRepo) => {
   return primary.url;
 };
 
+// Resolve the Repository node id for a given url within a project. `role`
+// lives on the Repository node (not the HAS_REPO edge), so role mutations go
+// through updateNode and we need the node id. Returns null when not found.
+const findRepoIdByUrl = async (projectId, url) => {
+  const { nodes } = await getNeighbors({
+    label: 'Project',
+    id: projectId,
+    direction: 'out',
+    edgeLabel: 'HAS_REPO',
+  });
+  const match = nodes.find((n) => n.label === 'Repository' && n.url === url);
+  return match ? match.id : null;
+};
+
 // Reconcile repo role labels so exactly one repo carries `primary`. The
 // matching repo is promoted; any stale `primary` is demoted to `secondary`;
 // other roles are left untouched. Callers that already hold the repo list can
 // pass it in to avoid a redundant fetch.
-const syncPrimaryRepo = async (g, projectId, primaryUrl, preloadedRepos) => {
-  const repos = preloadedRepos ?? (await fetchRepos(g, projectId));
+const syncPrimaryRepo = async (projectId, primaryUrl, preloadedRepos) => {
+  const repos = preloadedRepos ?? (await fetchRepos(projectId));
 
   // Guard: if primaryUrl matches no repo, don't blindly demote the existing
   // primary (that would leave the project with zero primaries).
@@ -124,13 +124,10 @@ const syncPrimaryRepo = async (g, projectId, primaryUrl, preloadedRepos) => {
       repo.url === primaryUrl ? 'primary' : repo.role === 'primary' ? 'secondary' : repo.role;
     if (nextRole === repo.role) continue;
 
-    await g
-      .V()
-      .has('Project', 'id', projectId)
-      .out('HAS_REPO')
-      .has('Repository', 'url', repo.url)
-      .property(cardinality.single, 'role', nextRole)
-      .next();
+    const repoId = await findRepoIdByUrl(projectId, repo.url);
+    if (repoId) {
+      await updateNode({ label: 'Repository', id: repoId, properties: { role: nextRole } });
+    }
   }
 };
 
@@ -186,12 +183,12 @@ const guessRole = (url) => {
   return 'unknown';
 };
 
-// Ensure a HAS_REPO edge + Repository vertex exists for a legacy git_repo value.
+// Ensure a HAS_REPO edge + Repository node exists for a legacy git_repo value.
 // Called lazily on read — idempotent.
-const ensureLegacyRepoMigrated = async (g, projectId, legacyGitRepo) => {
+const ensureLegacyRepoMigrated = async (projectId, legacyGitRepo) => {
   if (!legacyGitRepo) return;
   // Defense-in-depth: this is the final gate before a value becomes a cloneable
-  // Repository vertex (and flows into the pool-worker's git clone execSync).
+  // Repository node (and flows into the pool-worker's git clone execSync).
   // Legacy git_repo is freeform, so we only enforce shell-safety here (not strict
   // owner/repo). Skip (don't throw) on a dangerous value — this runs on read paths
   // and must not break GETs of old projects.
@@ -201,29 +198,28 @@ const ensureLegacyRepoMigrated = async (g, projectId, legacyGitRepo) => {
     );
     return;
   }
-  const exists = await g
-    .V()
-    .has('Project', 'id', projectId)
-    .out('HAS_REPO')
-    .has('Repository', 'url', legacyGitRepo)
-    .hasNext();
-  if (exists) return;
+  const existing = await fetchRepos(projectId);
+  if (existing.some((r) => r.url === legacyGitRepo)) return;
 
   const repoId = `repo-${randomUUID()}`;
-  await g
-    .addV('Repository')
-    .property('id', repoId)
-    .property('url', legacyGitRepo)
-    .property('provider', 'github')
-    .property('role', 'primary')
-    .property('detected_stack', '')
-    .property('added_at', new Date().toISOString())
-    .as('r')
-    .V()
-    .has('Project', 'id', projectId)
-    .addE('HAS_REPO')
-    .to('r')
-    .next();
+  await addNode({
+    scope: { projectId },
+    label: 'Repository',
+    id: repoId,
+    properties: {
+      url: legacyGitRepo,
+      provider: 'github',
+      role: 'primary',
+      detected_stack: '',
+      added_at: new Date().toISOString(),
+    },
+  });
+  await addEdge({
+    scope: { projectId },
+    edgeLabel: 'HAS_REPO',
+    from: { label: 'Project', id: projectId },
+    to: { label: 'Repository', id: repoId },
+  });
 };
 
 // ---------------------------------------------------------------------------
@@ -408,29 +404,16 @@ async function detectRepoStack(repoUrl, token) {
 // Route: /projects/{projectId}/repos
 // ---------------------------------------------------------------------------
 
-const handleReposRoute = async (g, response, event, projectId, userId) => {
+const handleReposRoute = async (response, event, projectId, userId) => {
   const { httpMethod } = event;
 
   // Membership check — all repo routes require project membership
-  const isMember = await g
-    .V()
-    .has('Project', 'id', projectId)
-    .outE('HAS_MEMBER')
-    .inV()
-    .has('User', 'id', userId)
-    .hasNext();
+  const isMember = await hasMember({ projectId, userId });
   if (!isMember) return response(403, { error: 'Access denied' });
 
   if (httpMethod === 'DELETE') {
-    const allowed = await g
-      .V()
-      .has('Project', 'id', projectId)
-      .outE('HAS_MEMBER')
-      .has('role', P.within('owner', 'admin'))
-      .inV()
-      .has('User', 'id', userId)
-      .hasNext();
-    if (!allowed) {
+    const role = await fetchMembershipRole(projectId, userId);
+    if (role !== 'owner' && role !== 'admin') {
       return response(403, { error: 'Only project owners and admins can remove repositories' });
     }
 
@@ -438,37 +421,33 @@ const handleReposRoute = async (g, response, event, projectId, userId) => {
     if (!repoUrl) return response(400, { error: 'url query parameter is required' });
     const decoded = decodeURIComponent(repoUrl);
 
-    const existingRepos = await fetchRepos(g, projectId);
+    const existingRepos = await fetchRepos(projectId);
     const targetRepo = existingRepos.find((repo) => repo.url === decoded);
     if (!targetRepo) {
       return response(404, { error: 'Repository not found on this project' });
     }
 
-    await g
-      .V()
-      .has('Project', 'id', projectId)
-      .outE('HAS_REPO')
-      .where(__.inV().has('Repository', 'url', decoded))
-      .drop()
-      .next();
-
-    const stillReferenced = await g.V().has('Repository', 'url', decoded).inE('HAS_REPO').hasNext();
-    if (!stillReferenced) {
-      await g.V().has('Repository', 'url', decoded).drop().next();
+    // Per-project ownership: the Repository node belongs to this project, so
+    // delete it outright along with its incident HAS_REPO edge. No
+    // ref-counting — no other project shares this node (see the graph
+    // migration doc's "Repositories are per-project owned" decision).
+    const repoId = await findRepoIdByUrl(projectId, decoded);
+    if (repoId) {
+      await deleteNodeWithEdges({ label: 'Repository', id: repoId });
     }
 
     if (targetRepo.role === 'primary') {
-      const remainingRepos = await fetchRepos(g, projectId);
+      const remainingRepos = await fetchRepos(projectId);
       const nextPrimaryUrl = remainingRepos[0]?.url || '';
       if (nextPrimaryUrl) {
         // Reuse the list we just fetched to avoid a redundant round-trip.
-        await syncPrimaryRepo(g, projectId, nextPrimaryUrl, remainingRepos);
+        await syncPrimaryRepo(projectId, nextPrimaryUrl, remainingRepos);
       }
-      await g
-        .V()
-        .has('Project', 'id', projectId)
-        .property(cardinality.single, 'git_repo', nextPrimaryUrl)
-        .next();
+      await updateNode({
+        label: 'Project',
+        id: projectId,
+        properties: { git_repo: nextPrimaryUrl },
+      });
     }
 
     return response(200, { removed: decoded });
@@ -476,26 +455,17 @@ const handleReposRoute = async (g, response, event, projectId, userId) => {
 
   // GET /projects/{projectId}/repos
   if (httpMethod === 'GET') {
-    const legacyGitRepo = getVal(
-      (await g.V().has('Project', 'id', projectId).valueMap('git_repo').next()).value,
-      'git_repo',
-    );
-    await ensureLegacyRepoMigrated(g, projectId, legacyGitRepo);
-    const repos = await fetchRepos(g, projectId);
+    const project = await getNode({ label: 'Project', id: projectId });
+    const legacyGitRepo = project?.git_repo || '';
+    await ensureLegacyRepoMigrated(projectId, legacyGitRepo);
+    const repos = await fetchRepos(projectId);
     return response(200, repos);
   }
 
   // POST /projects/{projectId}/repos
   if (httpMethod === 'POST') {
-    const allowed = await g
-      .V()
-      .has('Project', 'id', projectId)
-      .outE('HAS_MEMBER')
-      .has('role', P.within('owner', 'admin'))
-      .inV()
-      .has('User', 'id', userId)
-      .hasNext();
-    if (!allowed) {
+    const role = await fetchMembershipRole(projectId, userId);
+    if (role !== 'owner' && role !== 'admin') {
       return response(403, { error: 'Only project owners and admins can add repositories' });
     }
 
@@ -508,13 +478,10 @@ const handleReposRoute = async (g, response, event, projectId, userId) => {
     if (repoInputError) return response(400, { error: repoInputError });
 
     // Check for duplicates
-    const duplicate = await g
-      .V()
-      .has('Project', 'id', projectId)
-      .out('HAS_REPO')
-      .has('Repository', 'url', data.url)
-      .hasNext();
-    if (duplicate) return response(409, { error: 'Repository already added to this project' });
+    const existing = await fetchRepos(projectId);
+    if (existing.some((r) => r.url === data.url)) {
+      return response(409, { error: 'Repository already added to this project' });
+    }
 
     // Run quick detection (non-blocking — failures are non-fatal)
     const token = await getUserGitToken(userId);
@@ -533,36 +500,36 @@ const handleReposRoute = async (g, response, event, projectId, userId) => {
     const provider = data.provider || 'github';
     const detectedStack = data.detectedStack || detection.summary || '';
 
-    await g
-      .addV('Repository')
-      .property('id', newRepoId)
-      .property('url', data.url)
-      .property('provider', provider)
-      .property('role', repoRole)
-      .property('detected_stack', detectedStack)
-      .property('added_at', addedAt)
-      .as('r')
-      .V()
-      .has('Project', 'id', projectId)
-      .addE('HAS_REPO')
-      .to('r')
-      .next();
+    await addNode({
+      scope: { projectId },
+      label: 'Repository',
+      id: newRepoId,
+      properties: {
+        url: data.url,
+        provider,
+        role: repoRole,
+        detected_stack: detectedStack,
+        added_at: addedAt,
+      },
+    });
+    await addEdge({
+      scope: { projectId },
+      edgeLabel: 'HAS_REPO',
+      from: { label: 'Project', id: projectId },
+      to: { label: 'Repository', id: newRepoId },
+    });
 
     // Reconcile role labels and the legacy git_repo field. When the new repo is
     // primary, demote any previous primary so only one remains.
-    const allRepos = await fetchRepos(g, projectId);
+    const allRepos = await fetchRepos(projectId);
     let primaryUrl;
     if (repoRole === 'primary') {
-      await syncPrimaryRepo(g, projectId, data.url, allRepos);
+      await syncPrimaryRepo(projectId, data.url, allRepos);
       primaryUrl = data.url;
     } else {
       primaryUrl = derivePrimaryRepo(allRepos, '');
     }
-    await g
-      .V()
-      .has('Project', 'id', projectId)
-      .property(cardinality.single, 'git_repo', primaryUrl)
-      .next();
+    await updateNode({ label: 'Project', id: projectId, properties: { git_repo: primaryUrl } });
 
     return response(201, { url: data.url, provider, role: repoRole, detectedStack, addedAt });
   }
@@ -590,20 +557,7 @@ export const handler = async (event) => {
     return response(200, {});
   }
 
-  let conn;
   try {
-    conn = await getConnection();
-    let g = traversal().withRemote(conn);
-    if (process.env.GREMLIN_PARTITION) {
-      g = g.withStrategies(
-        new PartitionStrategy({
-          partitionKey: '_partition',
-          writePartition: process.env.GREMLIN_PARTITION,
-          readPartitions: [process.env.GREMLIN_PARTITION],
-        }),
-      );
-    }
-
     const { httpMethod, pathParameters, body, path } = event;
     const projectId = pathParameters?.projectId;
     const userId = event.requestContext?.authorizer?.claims?.sub;
@@ -619,7 +573,7 @@ export const handler = async (event) => {
     // issue_integration_enabled boolean. Idempotent. See parent issue #194.
     if (isMigrateTracker) {
       if (!userId) return response(401, { error: 'Unauthorized' });
-      const role = await fetchMembershipRole(g, projectId, userId);
+      const role = await fetchMembershipRole(projectId, userId);
       if (!role) return response(403, { error: 'Access denied' });
       if (role !== 'owner' && role !== 'admin') {
         return response(403, { error: 'Only project owners and admins can migrate trackers' });
@@ -632,7 +586,7 @@ export const handler = async (event) => {
           return response(400, { error: 'Invalid JSON body' });
         }
       }
-      const result = await runTrackerMigration(g, { projectId, dryRun });
+      const result = await runTrackerMigration({ projectId, dryRun });
       return response(200, result);
     }
 
@@ -647,7 +601,7 @@ export const handler = async (event) => {
     // a separate, repo-wide hardening pass.
     if (isAdminMigrationStatus) {
       if (!userId) return response(401, { error: 'Unauthorized' });
-      const result = await runTrackerMigration(g, { dryRun: true });
+      const result = await runTrackerMigration({ dryRun: true });
       return response(200, result);
     }
 
@@ -665,7 +619,7 @@ export const handler = async (event) => {
           return response(400, { error: 'Invalid JSON body' });
         }
       }
-      const result = await runTrackerMigration(g, { dryRun });
+      const result = await runTrackerMigration({ dryRun });
       return response(200, result);
     }
 
@@ -677,109 +631,96 @@ export const handler = async (event) => {
     // ---------------------------------------------------------------------------
     const requestPath = event.path || '';
     if (projectId && requestPath.endsWith('/mcp-servers')) {
-      return await handleProjectMcpServers(g, response, httpMethod, projectId, userId, body);
+      return await handleProjectMcpServers(response, httpMethod, projectId, userId, body);
     }
     if (projectId && requestPath.endsWith('/steering-docs')) {
-      return await handleProjectSteeringDocs(g, response, httpMethod, projectId, userId, body);
+      return await handleProjectSteeringDocs(response, httpMethod, projectId, userId, body);
     }
 
     // Route: /projects/{projectId}/repos
     if (projectId && /\/repos(\/|$)/.test(requestPath)) {
       if (!userId) return response(401, { error: 'Unauthorized' });
-      return await handleReposRoute(g, response, event, projectId, userId);
+      return await handleReposRoute(response, event, projectId, userId);
     }
 
     switch (httpMethod) {
       case 'GET':
         if (projectId) {
           // Single project lookup - verify user is a member and return their
-          // role. Single round-trip: role + project valueMap + trackers all
-          // fold into one traversal (parity with the list endpoint).
+          // role. The Gremlin path folded role + project valueMap + trackers
+          // into one traversal; with graph-ddb we compose the equivalent
+          // explicit reads: membership role, the Project node, its trackers,
+          // and its repos.
           if (!userId) return response(401, { error: 'Unauthorized' });
 
-          const single = await g
-            .V()
-            .has('Project', 'id', projectId)
-            .as('p')
-            .outE('HAS_MEMBER')
-            .as('e')
-            .inV()
-            .has('User', 'id', userId)
-            .select('e', 'p')
-            .by(__.values('role'))
-            .by(__.project('vertex', 'trackers').by(__.valueMap()).by(projectTrackersFoldStep()))
-            .next();
-          if (single.done) return response(403, { error: 'Access denied' });
+          const role = await fetchMembershipRole(projectId, userId);
+          if (!role) return response(403, { error: 'Access denied' });
 
-          const item = single.value;
-          const role = item instanceof Map ? item.get('e') : item.e;
-          const pBundle = item instanceof Map ? item.get('p') : item.p;
-          const v = pBundle instanceof Map ? pBundle.get('vertex') : pBundle.vertex;
-          const trackerMaps =
-            (pBundle instanceof Map ? pBundle.get('trackers') : pBundle.trackers) ?? [];
-          const legacyGitRepo = getVal(v, 'git_repo');
+          const v = await getNode({ label: 'Project', id: projectId });
+          if (!v) return response(403, { error: 'Access denied' });
+          const legacyGitRepo = v.git_repo || '';
 
-          // Lazy migration: ensure legacy git_repo has a corresponding Repository vertex
-          await ensureLegacyRepoMigrated(g, projectId, legacyGitRepo);
-          const repos = await fetchRepos(g, projectId);
+          // Lazy migration: ensure legacy git_repo has a corresponding Repository node.
+          await ensureLegacyRepoMigrated(projectId, legacyGitRepo);
+          const [trackers, repos] = await Promise.all([
+            fetchProjectTrackers(projectId),
+            fetchRepos(projectId),
+          ]);
           const project = {
-            id: getVal(v, 'id') || projectId,
-            name: getVal(v, 'name'),
-            gitProvider: getVal(v, 'git_provider') || 'github',
+            id: v.id || projectId,
+            name: v.name || '',
+            gitProvider: v.git_provider || 'github',
             gitRepo: derivePrimaryRepo(repos, legacyGitRepo),
-            agentCli: getVal(v, 'agent_cli') || 'kiro',
-            cliModels: parseCliModels(getVal(v, 'cli_models')),
-            issueIntegrationEnabled: getVal(v, 'issue_integration_enabled') === 'true',
-            createdAt: getVal(v, 'created_at') || new Date().toISOString(),
-            userRole: role || 'member',
-            trackers: trackerMaps.map(mapBinding),
+            agentCli: v.agent_cli || 'kiro',
+            cliModels: parseCliModels(v.cli_models),
+            issueIntegrationEnabled: v.issue_integration_enabled === 'true',
+            createdAt: v.created_at || new Date().toISOString(),
+            userRole: role,
+            trackers,
             repos,
           };
           return response(200, withLegacyTracker(project));
         }
 
-        // List projects - only return projects where the current user is a member.
-        // Trackers fold into the same traversal so we don't fan out into N+1
-        // per-project fetches.
+        // List projects - only return projects where the current user is a
+        // member. Resolved via the reverse HAS_MEMBER edges off the User node.
+        // The Gremlin path folded trackers into the same traversal; here each
+        // project's trackers + repos are fetched per-project, parallelized with
+        // Promise.allSettled so one slow/failing project can't 500 the list and
+        // the fan-out runs concurrently (matching the migrated list endpoints).
         if (!userId) return response(401, { error: 'Unauthorized' });
 
-        const results = await g
-          .V()
-          .has('User', 'id', userId)
-          .inE('HAS_MEMBER')
-          .as('e')
-          .outV()
-          .hasLabel('Project')
-          .as('p')
-          .select('e', 'p')
-          .by(__.values('role'))
-          .by(__.project('vertex', 'trackers').by(__.valueMap()).by(projectTrackersFoldStep()))
-          .toList();
+        const { nodes: memberProjects, edges: memberEdges } = await getNeighbors({
+          label: 'User',
+          id: userId,
+          direction: 'in',
+          edgeLabel: 'HAS_MEMBER',
+        });
+        const projectNodes = memberProjects.filter((n) => n.label === 'Project');
         const settled = await Promise.allSettled(
-          results.map(async (item) => {
-            // item is a Map with keys 'e' (role string) and 'p' ({vertex, trackers}).
-            const role = item instanceof Map ? item.get('e') : item.e;
-            const pBundle = item instanceof Map ? item.get('p') : item.p;
-            const v = pBundle instanceof Map ? pBundle.get('vertex') : pBundle.vertex;
-            const trackerMaps =
-              (pBundle instanceof Map ? pBundle.get('trackers') : pBundle.trackers) ?? [];
-            const pid = getVal(v, 'id');
-            const legacyGitRepo = getVal(v, 'git_repo');
+          projectNodes.map(async (v) => {
+            const pid = v.id;
+            const edge = memberEdges.find((e) => e.fromId === pid && e.toId === userId);
+            const role = edge?.role || 'member';
+            const legacyGitRepo = v.git_repo || '';
 
-            await ensureLegacyRepoMigrated(g, pid, legacyGitRepo);
-            const repos = await fetchRepos(g, pid);
+            await ensureLegacyRepoMigrated(pid, legacyGitRepo);
+            const [trackers, repos] = await Promise.all([
+              fetchProjectTrackers(pid),
+              fetchRepos(pid),
+            ]);
 
             return withLegacyTracker({
               id: pid,
-              name: getVal(v, 'name'),
-              gitProvider: getVal(v, 'git_provider') || 'github',
+              name: v.name || '',
+              gitProvider: v.git_provider || 'github',
               gitRepo: derivePrimaryRepo(repos, legacyGitRepo),
-              agentCli: getVal(v, 'agent_cli') || 'kiro',
-              cliModels: parseCliModels(getVal(v, 'cli_models')),
-              issueIntegrationEnabled: getVal(v, 'issue_integration_enabled') === 'true',
-              createdAt: getVal(v, 'created_at') || new Date().toISOString(),
-              userRole: role || 'member',
-              trackers: trackerMaps.map(mapBinding),
+              agentCli: v.agent_cli || 'kiro',
+              cliModels: parseCliModels(v.cli_models),
+              issueIntegrationEnabled: v.issue_integration_enabled === 'true',
+              createdAt: v.created_at || new Date().toISOString(),
+              userRole: role,
+              trackers,
               repos,
             });
           }),
@@ -847,21 +788,24 @@ export const handler = async (event) => {
         }
         const cliModels = cliModelsValidation.value;
 
-        // Create the project vertex with creator tracking
-        await g
-          .addV('Project')
-          .property('id', id)
-          .property('name', data.name)
-          .property('git_provider', data.gitProvider || 'github')
-          .property('git_repo', primaryUrl)
-          .property('agent_cli', data.agentCli || 'kiro')
-          .property('cli_models', JSON.stringify(cliModels))
-          .property('issue_integration_enabled', issueIntegrationEnabled ? 'true' : 'false')
-          .property('created_by', userId)
-          .property('created_at', createdAt)
-          .next();
+        // Create the project node with creator tracking
+        await addNode({
+          scope: { projectId: id },
+          label: 'Project',
+          id,
+          properties: {
+            name: data.name,
+            git_provider: data.gitProvider || 'github',
+            git_repo: primaryUrl,
+            agent_cli: data.agentCli || 'kiro',
+            cli_models: JSON.stringify(cliModels),
+            issue_integration_enabled: issueIntegrationEnabled ? 'true' : 'false',
+            created_by: userId,
+            created_at: createdAt,
+          },
+        });
 
-        // Create Repository vertices and HAS_REPO edges. Normalize so at most
+        // Create Repository nodes and HAS_REPO edges. Normalize so at most
         // one repo keeps the `primary` role: `primaryUrl` is the canonical
         // primary (first explicit primary, else first repo); any other repo
         // that asked for `primary` is demoted to `secondary`.
@@ -874,20 +818,24 @@ export const handler = async (event) => {
             requestedRole === 'primary' && repo.url !== primaryUrl ? 'secondary' : requestedRole;
           const provider = repo.provider || data.gitProvider || 'github';
 
-          await g
-            .addV('Repository')
-            .property('id', repoId)
-            .property('url', repo.url)
-            .property('provider', provider)
-            .property('role', repoRole)
-            .property('detected_stack', repo.detectedStack || '')
-            .property('added_at', addedAt)
-            .as('r')
-            .V()
-            .has('Project', 'id', id)
-            .addE('HAS_REPO')
-            .to('r')
-            .next();
+          await addNode({
+            scope: { projectId: id },
+            label: 'Repository',
+            id: repoId,
+            properties: {
+              url: repo.url,
+              provider,
+              role: repoRole,
+              detected_stack: repo.detectedStack || '',
+              added_at: addedAt,
+            },
+          });
+          await addEdge({
+            scope: { projectId: id },
+            edgeLabel: 'HAS_REPO',
+            from: { label: 'Project', id },
+            to: { label: 'Repository', id: repoId },
+          });
 
           reposOut.push({
             url: repo.url,
@@ -898,20 +846,28 @@ export const handler = async (event) => {
           });
         }
 
-        // Ensure the User vertex exists
-        const userExists = await g.V().has('User', 'id', userId).hasNext();
+        // Ensure the User node exists. The User is project-scoped; it lives in
+        // this project's partition so the HAS_MEMBER membership check can find
+        // it. (A user across multiple projects gets one User node per project
+        // partition — acceptable under the per-project scoping model.)
+        const userExists = await getNode({ label: 'User', id: userId });
         if (!userExists) {
-          await g.addV('User').property('id', userId).property('email', userEmail).next();
+          await addNode({
+            scope: { projectId: id },
+            label: 'User',
+            id: userId,
+            properties: { email: userEmail },
+          });
         }
 
         // Add the creator as project owner
-        await g
-          .V()
-          .has('Project', 'id', id)
-          .addE('HAS_MEMBER')
-          .property('role', 'owner')
-          .to(__.V().has('User', 'id', userId))
-          .next();
+        await addEdge({
+          scope: { projectId: id },
+          edgeLabel: 'HAS_MEMBER',
+          from: { label: 'Project', id },
+          to: { label: 'User', id: userId },
+          properties: { role: 'owner' },
+        });
 
         return response(201, {
           id,
@@ -930,7 +886,7 @@ export const handler = async (event) => {
         if (!userId) return response(401, { error: 'Unauthorized' });
 
         // Owners and admins can update project settings
-        const updaterRole = await fetchMembershipRole(g, projectId, userId);
+        const updaterRole = await fetchMembershipRole(projectId, userId);
         if (!updaterRole) return response(403, { error: 'Access denied' });
         if (updaterRole !== 'owner' && updaterRole !== 'admin') {
           return response(403, { error: 'Only project owners and admins can update settings' });
@@ -938,16 +894,12 @@ export const handler = async (event) => {
 
         const data = JSON.parse(body);
         if (data.name) {
-          await g
-            .V()
-            .has('Project', 'id', projectId)
-            .property(cardinality.single, 'name', data.name)
-            .next();
+          await updateNode({ label: 'Project', id: projectId, properties: { name: data.name } });
         }
         if (data.gitRepo !== undefined) {
           // SECURITY: same execSync sink as POST. This value also feeds
           // ensureLegacyRepoMigrated/syncPrimaryRepo, which can create a
-          // Repository vertex — so enforce the same strict owner/repo format
+          // Repository node — so enforce the same strict owner/repo format
           // as POST /repos. A looser value (full URL, extra path segments)
           // passes the shell-safe check but later makes parseOwnerRepo throw
           // inside trigger_pr_creation, bricking PR creation for the project.
@@ -956,22 +908,22 @@ export const handler = async (event) => {
               error: `Invalid gitRepo "${data.gitRepo}": expected "owner/repo".`,
             });
           }
-          await g
-            .V()
-            .has('Project', 'id', projectId)
-            .property(cardinality.single, 'git_repo', data.gitRepo)
-            .next();
+          await updateNode({
+            label: 'Project',
+            id: projectId,
+            properties: { git_repo: data.gitRepo },
+          });
           if (data.gitRepo) {
-            await ensureLegacyRepoMigrated(g, projectId, data.gitRepo);
-            await syncPrimaryRepo(g, projectId, data.gitRepo);
+            await ensureLegacyRepoMigrated(projectId, data.gitRepo);
+            await syncPrimaryRepo(projectId, data.gitRepo);
           }
         }
         if (data.gitProvider) {
-          await g
-            .V()
-            .has('Project', 'id', projectId)
-            .property(cardinality.single, 'git_provider', data.gitProvider)
-            .next();
+          await updateNode({
+            label: 'Project',
+            id: projectId,
+            properties: { git_provider: data.gitProvider },
+          });
         }
         if (data.agentCli) {
           const validClis = ['kiro', 'claude', 'opencode'];
@@ -980,11 +932,11 @@ export const handler = async (event) => {
               error: `Invalid agentCli value. Must be one of: ${validClis.join(', ')}`,
             });
           }
-          await g
-            .V()
-            .has('Project', 'id', projectId)
-            .property(cardinality.single, 'agent_cli', data.agentCli)
-            .next();
+          await updateNode({
+            label: 'Project',
+            id: projectId,
+            properties: { agent_cli: data.agentCli },
+          });
         }
         let normalizedCliModels;
         if (data.cliModels !== undefined) {
@@ -996,21 +948,20 @@ export const handler = async (event) => {
             });
           }
           normalizedCliModels = validation.value;
-          await g
-            .V()
-            .has('Project', 'id', projectId)
-            .property(cardinality.single, 'cli_models', JSON.stringify(normalizedCliModels))
-            .next();
+          await updateNode({
+            label: 'Project',
+            id: projectId,
+            properties: { cli_models: JSON.stringify(normalizedCliModels) },
+          });
         }
         if (data.issueIntegrationEnabled !== undefined) {
-          const vertex = g.V().has('Project', 'id', projectId);
-          await vertex
-            .property(
-              cardinality.single,
-              'issue_integration_enabled',
-              data.issueIntegrationEnabled ? 'true' : 'false',
-            )
-            .next();
+          await updateNode({
+            label: 'Project',
+            id: projectId,
+            properties: {
+              issue_integration_enabled: data.issueIntegrationEnabled ? 'true' : 'false',
+            },
+          });
         }
         return response(200, {
           id: projectId,
@@ -1019,33 +970,37 @@ export const handler = async (event) => {
         });
       }
 
-      case 'DELETE':
+      case 'DELETE': {
         if (!userId) return response(401, { error: 'Unauthorized' });
 
         // Only owners can delete projects
-        const canDelete = await g
-          .V()
-          .has('Project', 'id', projectId)
-          .outE('HAS_MEMBER')
-          .has('role', 'owner')
-          .inV()
-          .has('User', 'id', userId)
-          .hasNext();
-        if (!canDelete) return response(403, { error: 'Only project owners can delete projects' });
+        const deleterRole = await fetchMembershipRole(projectId, userId);
+        if (deleterRole !== 'owner') {
+          return response(403, { error: 'Only project owners can delete projects' });
+        }
 
-        // Drop associated Repository vertices first. drop() on an empty
-        // traversal is a no-op, so a rejection here is a real error — let it
-        // propagate to the handler-level catch instead of being swallowed.
-        await g
-          .V()
-          .has('Project', 'id', projectId)
-          .out('HAS_REPO')
-          .hasLabel('Repository')
-          .drop()
-          .next();
-
-        await g.V().has('Project', 'id', projectId).drop().next();
+        // Per-project ownership: this project owns its Repository and
+        // TrackerBinding child nodes outright (no cross-project sharing, no
+        // ref-counting — see the graph migration doc). Cascade-delete each
+        // child with its incident edges, then delete the Project node and its
+        // incident edges (HAS_MEMBER, HAS_SPRINT, HAS_REPO, HAS_TRACKER).
+        // deleteNodeWithEdges removes both the EOUT and EIN sides, so no edge
+        // item is orphaned. Sprint and User nodes are left in place (mirrors
+        // the old Gremlin Project.drop(), which dropped the Project vertex and
+        // its incident edges but not the connected Sprint/User vertices).
+        const { nodes: children } = await getNeighbors({
+          label: 'Project',
+          id: projectId,
+          direction: 'out',
+        });
+        for (const child of children) {
+          if (child.label === 'Repository' || child.label === 'TrackerBinding') {
+            await deleteNodeWithEdges({ label: child.label, id: child.id });
+          }
+        }
+        await deleteNodeWithEdges({ label: 'Project', id: projectId });
         return response(204, {});
+      }
 
       default:
         return response(405, { error: 'Method not allowed' });
@@ -1055,16 +1010,7 @@ export const handler = async (event) => {
     return response(500, {
       error: 'Internal server error',
       message: err.message,
-      neptune: process.env.NEPTUNE_ENDPOINT,
     });
-  } finally {
-    if (conn) {
-      try {
-        await conn.close();
-      } catch (e) {
-        console.error('Error closing connection:', e);
-      }
-    }
   }
 };
 
@@ -1072,31 +1018,22 @@ export const handler = async (event) => {
 // Project-level MCP servers: GET/PUT /projects/{projectId}/mcp-servers
 // ---------------------------------------------------------------------------
 
-async function handleProjectMcpServers(g, response, httpMethod, projectId, userId, body) {
+async function handleProjectMcpServers(response, httpMethod, projectId, userId, body) {
   if (!userId) return response(401, { error: 'Unauthorized' });
 
   // Verify user is a project member
-  const memberEdges = await g
-    .V()
-    .has('Project', 'id', projectId)
-    .outE('HAS_MEMBER')
-    .as('e')
-    .inV()
-    .has('User', 'id', userId)
-    .select('e')
-    .by(__.valueMap())
-    .toList();
-  if (memberEdges.length === 0) return response(403, { error: 'Access denied' });
+  const isMember = await hasMember({ projectId, userId });
+  if (!isMember) return response(403, { error: 'Access denied' });
 
   if (httpMethod === 'GET') {
-    const result = await g.V().has('Project', 'id', projectId).valueMap('mcp_servers').next();
-    const raw = result.value ? getVal(result.value, 'mcp_servers') : '[]';
+    const project = await getNode({ label: 'Project', id: projectId });
+    const raw = project?.mcp_servers || '[]';
     return response(200, { mcpServers: raw || '[]' });
   }
 
   if (httpMethod === 'PUT') {
     // Only owners and admins can update MCP servers
-    const role = await fetchMembershipRole(g, projectId, userId);
+    const role = await fetchMembershipRole(projectId, userId);
     if (!role) return response(403, { error: 'Access denied' });
     if (role !== 'owner' && role !== 'admin') {
       return response(403, { error: 'Only project owners and admins can update MCP servers' });
@@ -1111,11 +1048,11 @@ async function handleProjectMcpServers(g, response, httpMethod, projectId, userI
         issues: validation.issues,
       });
     }
-    await g
-      .V()
-      .has('Project', 'id', projectId)
-      .property(cardinality.single, 'mcp_servers', mcpServersJson)
-      .next();
+    await updateNode({
+      label: 'Project',
+      id: projectId,
+      properties: { mcp_servers: mcpServersJson },
+    });
     return response(200, { saved: true });
   }
 
@@ -1126,29 +1063,20 @@ async function handleProjectMcpServers(g, response, httpMethod, projectId, userI
 // Project-level steering docs: GET/PUT /projects/{projectId}/steering-docs
 // ---------------------------------------------------------------------------
 
-async function handleProjectSteeringDocs(g, response, httpMethod, projectId, userId, body) {
+async function handleProjectSteeringDocs(response, httpMethod, projectId, userId, body) {
   if (!userId) return response(401, { error: 'Unauthorized' });
 
   // Verify user is a project member
-  const memberEdges = await g
-    .V()
-    .has('Project', 'id', projectId)
-    .outE('HAS_MEMBER')
-    .as('e')
-    .inV()
-    .has('User', 'id', userId)
-    .select('e')
-    .by(__.valueMap())
-    .toList();
-  if (memberEdges.length === 0) return response(403, { error: 'Access denied' });
+  const isMember = await hasMember({ projectId, userId });
+  if (!isMember) return response(403, { error: 'Access denied' });
 
   const artifactsBucket = process.env.ARTIFACTS_BUCKET;
   const region = process.env.AWS_REGION || 'us-east-1';
   const s3 = new S3Client({ region });
 
   if (httpMethod === 'GET') {
-    const result = await g.V().has('Project', 'id', projectId).valueMap('steering_docs').next();
-    const raw = result.value ? getVal(result.value, 'steering_docs') : '[]';
+    const project = await getNode({ label: 'Project', id: projectId });
+    const raw = project?.steering_docs || '[]';
     let docs = [];
     try {
       docs = JSON.parse(raw || '[]');
@@ -1178,7 +1106,7 @@ async function handleProjectSteeringDocs(g, response, httpMethod, projectId, use
 
   if (httpMethod === 'PUT') {
     // Only owners and admins can update steering docs
-    const role = await fetchMembershipRole(g, projectId, userId);
+    const role = await fetchMembershipRole(projectId, userId);
     if (!role) return response(403, { error: 'Access denied' });
     if (role !== 'owner' && role !== 'admin') {
       return response(403, { error: 'Only project owners and admins can update steering docs' });
@@ -1223,13 +1151,13 @@ async function handleProjectSteeringDocs(g, response, httpMethod, projectId, use
       savedDocs.push({ filename: safeBase, s3Key });
     }
 
-    // Persist metadata to Neptune
+    // Persist metadata to the graph store
     const metadataJson = JSON.stringify(savedDocs);
-    await g
-      .V()
-      .has('Project', 'id', projectId)
-      .property(cardinality.single, 'steering_docs', metadataJson)
-      .next();
+    await updateNode({
+      label: 'Project',
+      id: projectId,
+      properties: { steering_docs: metadataJson },
+    });
 
     return response(200, { saved: true, uploadUrls });
   }

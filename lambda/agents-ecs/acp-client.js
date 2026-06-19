@@ -10,10 +10,11 @@ const {
   PostToConnectionCommand,
 } = require('@aws-sdk/client-apigatewaymanagementapi');
 const { SSMClient, GetParameterCommand } = require('@aws-sdk/client-ssm');
-const gremlin = require('gremlin');
-const { fromNodeProviderChain } = require('@aws-sdk/credential-providers');
-const { getUrlAndHeaders } = require('gremlin-aws-sigv4/lib/utils');
 const { parseMcpServersJson: parseSharedMcpServersJson } = require('../shared/mcp-validator');
+// Shared DynamoDB adjacency-list graph client. Vendored into the image next to
+// this file at build time (the Dockerfile copies agents-ecs/graph-ddb.js into
+// /opt/acp-client); reads its table name from process.env.GRAPH_TABLE.
+const graph = require('./graph-ddb');
 
 // ---------------------------------------------------------------------------
 // Driver — pluggable agent CLI abstraction
@@ -26,7 +27,7 @@ const DEFAULT_REQUEST_TIMEOUT_MS = parseInt(process.env.ACP_REQUEST_TIMEOUT_MS |
 const REDACTED = '<redacted>';
 
 // ---------------------------------------------------------------------------
-// MCP servers — merged from global (SSM), project (Neptune), task (Neptune)
+// MCP servers — merged from global (SSM), project (graph), task (graph)
 // ---------------------------------------------------------------------------
 // Cached after first load to avoid redundant lookups within the same session.
 let mergedMcpServers = null;
@@ -117,8 +118,8 @@ function parseMcpServersJson(raw, source) {
 /**
  * Load and merge MCP server definitions from all three scopes:
  *   Global  — SSM Parameter Store (environment-wide, managed via Admin UI)
- *   Project — Neptune Project node `mcp_servers` property
- *   Task    — Neptune Task node `mcp_servers` property (only when taskId is set)
+ *   Project — graph Project node `mcp_servers` property
+ *   Task    — graph Task node `mcp_servers` property (only when taskId is set)
  *
  * Deduplication by `name`: task > project > global (more specific scope wins).
  * Non-conflicting servers (different names) are all included.
@@ -142,65 +143,36 @@ async function loadMergedMcpServers(projectId, taskId) {
     }
   }
 
-  // 2. Load project and task servers from Neptune
+  // 2. Load project and task servers from the graph
   let projectServers = [];
   let taskServers = [];
-  const neptuneEndpoint = process.env.NEPTUNE_ENDPOINT;
-  if (neptuneEndpoint && projectId && projectId !== 'unknown') {
+  if (projectId && projectId !== 'unknown') {
     try {
-      const credentials = await fromNodeProviderChain()();
-      const signerCredentials = toNeptuneSignerCredentials(credentials, env.region);
-      const connInfo = getUrlAndHeaders(
-        neptuneEndpoint,
-        '8182',
-        signerCredentials,
-        '/gremlin',
-        'wss',
-      );
-      const conn = new DriverRemoteConnection(connInfo.url, { headers: connInfo.headers });
-      const g = traversal().withRemote(conn);
-      try {
-        // Single Gremlin query: fetch project and (optionally) task mcp_servers
-        const projectResult = await g
-          .V()
-          .has('Project', 'id', projectId)
-          .valueMap('mcp_servers')
-          .next();
-        if (projectResult.value) {
-          const raw =
-            projectResult.value instanceof Map
-              ? (projectResult.value.get('mcp_servers') || [])[0]
-              : (projectResult.value['mcp_servers'] || [])[0];
-          if (raw) {
-            try {
-              projectServers = parseMcpServersJson(raw, 'project');
-            } catch {
-              console.error('[acp] Could not parse project mcp_servers:', raw);
-            }
-          }
+      // The DynamoDB graph client returns clean node objects with plain scalar
+      // properties, so mcp_servers is read directly (no valueMap array unwrap).
+      const projectNode = await graph.getNode({ label: 'Project', id: projectId });
+      const projectRaw = projectNode?.mcp_servers;
+      if (projectRaw) {
+        try {
+          projectServers = parseMcpServersJson(projectRaw, 'project');
+        } catch {
+          console.error('[acp] Could not parse project mcp_servers:', projectRaw);
         }
+      }
 
-        if (taskId) {
-          const taskResult = await g.V().has('Task', 'id', taskId).valueMap('mcp_servers').next();
-          if (taskResult.value) {
-            const raw =
-              taskResult.value instanceof Map
-                ? (taskResult.value.get('mcp_servers') || [])[0]
-                : (taskResult.value['mcp_servers'] || [])[0];
-            if (raw) {
-              try {
-                taskServers = parseMcpServersJson(raw, 'task');
-              } catch {
-                console.error('[acp] Could not parse task mcp_servers:', raw);
-              }
-            }
+      if (taskId) {
+        const taskNode = await graph.getNode({ label: 'Task', id: taskId });
+        const taskRaw = taskNode?.mcp_servers;
+        if (taskRaw) {
+          try {
+            taskServers = parseMcpServersJson(taskRaw, 'task');
+          } catch {
+            console.error('[acp] Could not parse task mcp_servers:', taskRaw);
           }
         }
-      } finally {
-        await conn.close();
       }
     } catch (err) {
-      console.error('[acp] Failed to load scoped MCP servers from Neptune:', err.message);
+      console.error('[acp] Failed to load scoped MCP servers from the graph:', err.message);
     }
   }
 
@@ -216,9 +188,6 @@ async function loadMergedMcpServers(projectId, taskId) {
 
 const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({}));
 
-const traversal = gremlin.process.AnonymousTraversalSource.traversal;
-const DriverRemoteConnection = gremlin.driver.DriverRemoteConnection;
-
 const env = {
   executionId: process.env.EXECUTION_ID || 'unknown',
   projectId: process.env.PROJECT_ID || 'unknown',
@@ -230,45 +199,8 @@ const env = {
   submitQuestionLambda: process.env.SUBMIT_QUESTION_LAMBDA,
   connectionsTable: process.env.CONNECTIONS_TABLE,
   websocketEndpoint: process.env.WEBSOCKET_ENDPOINT,
-  neptuneEndpoint: process.env.NEPTUNE_ENDPOINT,
   region: process.env.AWS_REGION || 'us-east-1',
 };
-
-function toNeptuneSignerCredentials(credentials, region) {
-  return {
-    accessKeyId: credentials.accessKeyId,
-    accessKey: credentials.accessKeyId,
-    secretAccessKey: credentials.secretAccessKey,
-    secretKey: credentials.secretAccessKey,
-    sessionToken: credentials.sessionToken,
-    region,
-  };
-}
-
-const getConnection = async () => {
-  if (!env.neptuneEndpoint) return null;
-  const credentials = await fromNodeProviderChain()();
-  const signerCredentials = toNeptuneSignerCredentials(credentials, env.region);
-  const connInfo = getUrlAndHeaders(
-    env.neptuneEndpoint,
-    '8182',
-    signerCredentials,
-    '/gremlin',
-    'wss',
-  );
-  return new DriverRemoteConnection(connInfo.url, { headers: connInfo.headers });
-};
-
-async function withNeptune(fn) {
-  const conn = await getConnection();
-  if (!conn) return;
-  try {
-    const g = traversal().withRemote(conn);
-    return await fn(g);
-  } finally {
-    await conn.close();
-  }
-}
 
 let msgId = 0;
 const pending = new Map();
@@ -524,42 +456,38 @@ async function saveStatus(status) {
     return;
   }
 
-  // Update Sprint vertex with completion status
+  // Update Sprint node with completion status
   if (env.sprintId) {
     try {
-      await withNeptune(async (g) => {
-        const { cardinality } = gremlin.process;
-        const agentStatus = status === 'completed' ? 'completed' : 'failed';
-        await g
-          .V()
-          .has('Sprint', 'id', env.sprintId)
-          .property(cardinality.single, 'current_agent_status', agentStatus)
-          .property(cardinality.single, 'agent_completed_at', new Date().toISOString())
-          .next();
+      const agentStatus = status === 'completed' ? 'completed' : 'failed';
+      await graph.updateNode({
+        label: 'Sprint',
+        id: env.sprintId,
+        properties: {
+          current_agent_status: agentStatus,
+          agent_completed_at: new Date().toISOString(),
+        },
       });
       console.log(`[acp] Updated Sprint ${env.sprintId} status to '${status}'`);
     } catch (err) {
-      console.error('[acp] Failed to update Sprint status in Neptune:', err.message);
+      console.error('[acp] Failed to update Sprint status in the graph:', err.message);
     }
   }
 
-  // Clear task_execution_status on the Task vertex so the orchestrator knows this agent is done.
+  // Clear task_execution_status on the Task node so the orchestrator knows this agent is done.
   // Without this, task_execution_status stays "RUNNING" forever and the orchestrator
   // thinks an agent is still working on the task.
   if (env.agentTaskId) {
     try {
-      await withNeptune(async (g) => {
-        const { cardinality } = gremlin.process;
-        const execStatus = status === 'completed' ? 'COMPLETED' : 'FAILED';
-        await g
-          .V()
-          .has('Task', 'id', env.agentTaskId)
-          .property(cardinality.single, 'task_execution_status', execStatus)
-          .next();
-        console.log(`[acp] Updated task ${env.agentTaskId} task_execution_status to ${execStatus}`);
+      const execStatus = status === 'completed' ? 'COMPLETED' : 'FAILED';
+      await graph.updateNode({
+        label: 'Task',
+        id: env.agentTaskId,
+        properties: { task_execution_status: execStatus },
       });
+      console.log(`[acp] Updated task ${env.agentTaskId} task_execution_status to ${execStatus}`);
     } catch (err) {
-      console.error('[acp] Failed to update Task status in Neptune:', err.message);
+      console.error('[acp] Failed to update Task status in the graph:', err.message);
     }
   }
 }
@@ -757,7 +685,7 @@ async function main() {
 // ACP mode — JSON-RPC 2.0 over stdio (kiro, opencode, claude-agent-acp)
 // ---------------------------------------------------------------------------
 async function runAcpMode() {
-  // Load merged MCP servers from SSM (global), Neptune project, and Neptune task.
+  // Load merged MCP servers from SSM (global), graph project, and graph task.
   // Result is cached within this process for the session lifetime.
   // Default `env` to [] when missing — kiro-cli's ACP deserializer rejects
   // stdio MCP entries without an `env` field and silently exits with code 0
@@ -802,7 +730,7 @@ async function runAcpMode() {
       // Driver-specific env vars (e.g. KIRO_LOG_LEVEL, ANTHROPIC_API_KEY)
       ...driverEnv,
       // Always forward these to the ACP subprocess
-      NEPTUNE_ENDPOINT: process.env.NEPTUNE_ENDPOINT || '',
+      GRAPH_TABLE: process.env.GRAPH_TABLE || '',
       PROJECT_ID: env.projectId,
       SPRINT_ID: process.env.SPRINT_ID || '',
       QUESTIONS_TABLE: process.env.QUESTIONS_TABLE || '',
@@ -878,7 +806,7 @@ async function runAcpMode() {
   // they only forward the env vars listed here. Kiro/OpenCode inherit the full
   // parent env, so they worked without this, but claude-agent-acp requires it.
   const graphMcpEnv = [
-    { name: 'NEPTUNE_ENDPOINT', value: process.env.NEPTUNE_ENDPOINT || '' },
+    { name: 'GRAPH_TABLE', value: process.env.GRAPH_TABLE || '' },
     { name: 'PROJECT_ID', value: env.projectId || '' },
     { name: 'SPRINT_ID', value: process.env.SPRINT_ID || '' },
     { name: 'QUESTIONS_TABLE', value: process.env.QUESTIONS_TABLE || '' },

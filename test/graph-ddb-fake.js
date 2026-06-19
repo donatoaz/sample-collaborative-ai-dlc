@@ -161,6 +161,14 @@ export function createGraphFake() {
     nodes.delete(nodeKey(label, id));
   };
 
+  const deleteNodeWithEdges = async ({ label, id }) => {
+    nodes.delete(nodeKey(label, id));
+    edges = edges.filter(
+      (e) =>
+        !((e.fromId === id && e.fromLabel === label) || (e.toId === id && e.toLabel === label)),
+    );
+  };
+
   const addEdge = async ({ scope, edgeLabel, from, to, properties = {} }) => {
     const scopeId = scopeIdFor(scope);
     // De-dup on (scopeId, edgeLabel, from, to) so re-adds don't pile up.
@@ -181,6 +189,19 @@ export function createGraphFake() {
       toLabel: to.label,
       ...properties,
     });
+  };
+
+  const updateEdge = async ({ scope, edgeLabel, from, to, properties = {} }) => {
+    const scopeId = scopeIdFor(scope);
+    const edge = edges.find(
+      (e) =>
+        e.scopeId === scopeId &&
+        e.edgeLabel === edgeLabel &&
+        e.fromId === from.id &&
+        e.toId === to.id,
+    );
+    if (!edge) return;
+    for (const [k, v] of Object.entries(properties)) edge[k] = v;
   };
 
   const dropEdge = async ({ scope, edgeLabel, from, to }) => {
@@ -208,7 +229,9 @@ export function createGraphFake() {
     addNode,
     updateNode,
     deleteNode,
+    deleteNodeWithEdges,
     addEdge,
+    updateEdge,
     dropEdge,
   };
 

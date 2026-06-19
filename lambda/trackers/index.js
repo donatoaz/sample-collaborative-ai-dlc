@@ -1,8 +1,4 @@
 import { randomUUID, createHmac, timingSafeEqual } from 'node:crypto';
-import gremlin from 'gremlin';
-import { PartitionStrategy } from 'gremlin/lib/process/traversal-strategy.js';
-import { fromNodeProviderChain } from '@aws-sdk/credential-providers';
-import { getUrlAndHeaders } from 'gremlin-aws-sigv4/lib/utils.js';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import {
   DynamoDBDocumentClient,
@@ -17,11 +13,8 @@ import {
   PutSecretValueCommand,
 } from '@aws-sdk/client-secrets-manager';
 import { buildResponse } from '../shared/response.js';
-import {
-  trackerBindingProjectionStep,
-  mapBinding,
-  fetchMembershipRole,
-} from '../shared/trackers.js';
+import { fetchMembershipRole, fetchProjectTrackers } from '../shared/trackers.js';
+import { getNode, addNode, addEdge, deleteNodeWithEdges } from '../shared/graph-ddb.js';
 import { getProvider, KNOWN_PROVIDERS, ProviderError } from './providers/index.js';
 import {
   buildAuthorizeUrl,
@@ -30,8 +23,9 @@ import {
   persistConnection,
 } from './providers/jira-cloud.js';
 
-const DriverRemoteConnection = gremlin.driver.DriverRemoteConnection;
-const traversal = gremlin.process.AnonymousTraversalSource.traversal;
+// Multi-tenant partitioning (the Gremlin PartitionStrategy / GREMLIN_PARTITION)
+// is deferred — the DynamoDB graph store does not replicate it. See the graph
+// migration open-decisions doc (D7).
 
 const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({}));
 const ssm = new SSMClient({});
@@ -150,17 +144,6 @@ const writeOAuthSecret = async (envVarName, clientId, clientSecret) => {
   );
 };
 
-const getConnection = async () => {
-  const host = process.env.NEPTUNE_ENDPOINT;
-  const port = process.env.GREMLIN_PORT ?? '8182';
-  const protocol = process.env.GREMLIN_PROTOCOL ?? 'wss';
-
-  const credentials = await fromNodeProviderChain()();
-  credentials.region = process.env.AWS_REGION ?? 'us-east-1';
-  const { url, headers } = getUrlAndHeaders(host, port, credentials, '/gremlin', protocol);
-  return new DriverRemoteConnection(url, { headers });
-};
-
 const requireUserId = (event) => event.requestContext?.authorizer?.claims?.sub;
 
 // Synthetic-binding id served for legacy projects (issue_integration_enabled
@@ -169,32 +152,15 @@ const requireUserId = (event) => event.requestContext?.authorizer?.claims?.sub;
 // unmigrated project without writing any new graph state.
 const LEGACY_GITHUB_BINDING_ID = 'legacy-github';
 
-// Tiny `coalesce(values('k'), constant(null))` helper used by the legacy
-// project lookup. Inlined to keep the projection block readable.
-const coalesceProp = (key) =>
-  gremlin.process.statics.coalesce(
-    gremlin.process.statics.values(key),
-    gremlin.process.statics.constant(null),
-  );
-
 // Reads gitRepo + issue_integration_enabled for a project so we can
 // synthesize a github-issues binding for legacy callers. Returns null when
 // the project doesn't qualify (no gitRepo, or already migrated).
-const fetchLegacyBindingFor = async (g, projectId) => {
-  const r = await g
-    .V()
-    .has('Project', 'id', projectId)
-    .project('gitRepo', 'gitProvider', 'issueIntegrationEnabled', 'createdAt')
-    .by(coalesceProp('git_repo'))
-    .by(coalesceProp('git_provider'))
-    .by(coalesceProp('issue_integration_enabled'))
-    .by(coalesceProp('created_at'))
-    .next();
-  if (r.done) return null;
-  const get = (k) => (r.value instanceof Map ? r.value.get(k) : r.value[k]);
-  const gitRepo = get('gitRepo');
-  const gitProvider = get('gitProvider') || 'github';
-  const enabled = get('issueIntegrationEnabled') === 'true';
+const fetchLegacyBindingFor = async (projectId) => {
+  const project = await getNode({ label: 'Project', id: projectId });
+  if (!project) return null;
+  const gitRepo = project.git_repo || null;
+  const gitProvider = project.git_provider || 'github';
+  const enabled = project.issue_integration_enabled === 'true';
   if (!enabled || !gitRepo || gitProvider !== 'github') return null;
   return {
     id: LEGACY_GITHUB_BINDING_ID,
@@ -202,45 +168,29 @@ const fetchLegacyBindingFor = async (g, projectId) => {
     instance: 'public',
     externalProjectKey: gitRepo,
     displayName: gitRepo,
-    createdAt: get('createdAt') || null,
+    createdAt: project.created_at || null,
     createdBy: null,
   };
 };
 
-// Membership + binding lookups both project server-side via the shared
-// `trackerBindingProjectionStep`, returning camelCase API shape directly so
-// no JS-side reshape is needed. Recognizes the legacy-github sentinel id
-// and synthesizes a binding from the project's gitRepo when applicable.
-const fetchBinding = async (g, projectId, bindingId) => {
+// Resolve a single TrackerBinding by id, projected into the camelCase API
+// shape. Recognizes the legacy-github sentinel id and synthesizes a binding
+// from the project's gitRepo when applicable. Returns null when not found.
+const fetchBinding = async (projectId, bindingId) => {
   if (bindingId === LEGACY_GITHUB_BINDING_ID) {
-    return fetchLegacyBindingFor(g, projectId);
+    return fetchLegacyBindingFor(projectId);
   }
-  const r = await g
-    .V()
-    .has('Project', 'id', projectId)
-    .out('HAS_TRACKER')
-    .hasLabel('TrackerBinding')
-    .has('id', bindingId)
-    .flatMap(trackerBindingProjectionStep())
-    .next();
-  if (r.done) return null;
-  return mapBinding(r.value);
+  const bindings = await fetchProjectTrackers(projectId);
+  return bindings.find((b) => b.id === bindingId) || null;
 };
 
 // Returns real bindings + the synthetic legacy one when the project still
 // uses issue_integration_enabled. Two disjoint reads run concurrently.
-const listBindingsForProject = async (g, projectId) => {
-  const [list, legacy] = await Promise.all([
-    g
-      .V()
-      .has('Project', 'id', projectId)
-      .out('HAS_TRACKER')
-      .hasLabel('TrackerBinding')
-      .flatMap(trackerBindingProjectionStep())
-      .toList(),
-    fetchLegacyBindingFor(g, projectId),
+const listBindingsForProject = async (projectId) => {
+  const [bindings, legacy] = await Promise.all([
+    fetchProjectTrackers(projectId),
+    fetchLegacyBindingFor(projectId),
   ]);
-  const bindings = list.map(mapBinding);
   if (legacy && bindings.length === 0) bindings.push(legacy);
   return bindings;
 };
@@ -642,34 +592,21 @@ export const handler = async (event) => {
   const projectId = pathParameters.projectId;
   if (!projectId) return response(404, { error: 'Not found' });
 
-  let conn;
   try {
-    conn = await getConnection();
-    let g = traversal().withRemote(conn);
-    if (process.env.GREMLIN_PARTITION) {
-      g = g.withStrategies(
-        new PartitionStrategy({
-          partitionKey: '_partition',
-          writePartition: process.env.GREMLIN_PARTITION,
-          readPartitions: [process.env.GREMLIN_PARTITION],
-        }),
-      );
-    }
-
     const bindingId = pathParameters.bindingId;
 
     // Fire role + binding lookup concurrently when a bindingId is present
     // (disjoint reads on different parts of the graph). Saves a round-trip
     // on the hot issue-list path.
     const [role, bindingOrNull] = await Promise.all([
-      fetchMembershipRole(g, projectId, userId),
-      bindingId ? fetchBinding(g, projectId, bindingId) : Promise.resolve(null),
+      fetchMembershipRole(projectId, userId),
+      bindingId ? fetchBinding(projectId, bindingId) : Promise.resolve(null),
     ]);
     if (!role) return response(403, { error: 'Access denied' });
 
     // GET /projects/{id}/trackers
     if (httpMethod === 'GET' && !bindingId) {
-      const bindings = await listBindingsForProject(g, projectId);
+      const bindings = await listBindingsForProject(projectId);
       return response(200, bindings);
     }
 
@@ -721,23 +658,25 @@ export const handler = async (event) => {
 
       const id = randomUUID();
       const createdAt = new Date().toISOString();
-      await g
-        .V()
-        .has('Project', 'id', projectId)
-        .as('p')
-        .addV('TrackerBinding')
-        .property('id', id)
-        .property('provider', provider)
-        .property('instance', instance)
-        .property('external_project_key', externalProjectKey)
-        .property('display_name', displayName)
-        .property('created_at', createdAt)
-        .property('created_by', userId)
-        .as('b')
-        .addE('HAS_TRACKER')
-        .from_('p')
-        .to('b')
-        .next();
+      await addNode({
+        scope: { projectId },
+        label: 'TrackerBinding',
+        id,
+        properties: {
+          provider,
+          instance,
+          external_project_key: externalProjectKey,
+          display_name: displayName,
+          created_at: createdAt,
+          created_by: userId,
+        },
+      });
+      await addEdge({
+        scope: { projectId },
+        edgeLabel: 'HAS_TRACKER',
+        from: { label: 'Project', id: projectId },
+        to: { label: 'TrackerBinding', id },
+      });
 
       return response(201, {
         id,
@@ -767,14 +706,10 @@ export const handler = async (event) => {
         });
       }
       if (!bindingOrNull) return response(404, { error: 'Binding not found' });
-      await g
-        .V()
-        .has('Project', 'id', projectId)
-        .out('HAS_TRACKER')
-        .hasLabel('TrackerBinding')
-        .has('id', bindingId)
-        .drop()
-        .next();
+      // Per-project ownership: the TrackerBinding node belongs to this project,
+      // so delete it outright along with its incident HAS_TRACKER edge (both
+      // EOUT + EIN sides). No ref-counting / cross-project sharing.
+      await deleteNodeWithEdges({ label: 'TrackerBinding', id: bindingId });
       return response(204, {});
     }
 
@@ -831,11 +766,5 @@ export const handler = async (event) => {
   } catch (err) {
     console.error('Error:', err);
     return response(500, { error: 'Internal server error', message: err.message });
-  } finally {
-    if (conn) {
-      try {
-        await conn.close();
-      } catch {}
-    }
   }
 };

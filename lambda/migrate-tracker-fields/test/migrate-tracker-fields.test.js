@@ -1,45 +1,36 @@
 import { beforeAll, beforeEach, afterAll, afterEach, describe, it, expect, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
-import gremlin from 'gremlin';
-import { PartitionStrategy } from 'gremlin/lib/process/traversal-strategy.js';
 
 const NOW = new Date('2026-05-28T00:00:00.000Z');
-const PARTITION = `t-${randomUUID()}`;
+
+// The handler delegates all graph access to ../shared/graph-ddb.js (via the
+// shared tracker-migration core). We mock that module with an in-memory
+// adjacency-list fake (see test/graph-ddb-fake.js) so the test no longer needs
+// the Gremlin testcontainer.
+const graph = vi.hoisted(() => {
+  return { instance: null };
+});
+
+vi.mock('../../shared/graph-ddb.js', async () => {
+  const { createGraphFake } = await import('../../../test/graph-ddb-fake.js');
+  graph.instance = createGraphFake();
+  return graph.instance.module;
+});
 
 let handler;
-let conn;
-let g;
 
 beforeAll(async () => {
-  vi.stubEnv('GREMLIN_PARTITION', PARTITION);
-  vi.stubEnv('AWS_PROFILE', undefined);
   ({ handler } = await import('../index.js'));
-
-  const url = `ws://${process.env.NEPTUNE_ENDPOINT}:${process.env.GREMLIN_PORT}/gremlin`;
-  conn = new gremlin.driver.DriverRemoteConnection(url);
-  g = gremlin.process.AnonymousTraversalSource.traversal()
-    .withRemote(conn)
-    .withStrategies(
-      new PartitionStrategy({
-        partitionKey: '_partition',
-        writePartition: PARTITION,
-        readPartitions: [PARTITION],
-      }),
-    );
 });
 
-afterAll(async () => {
+afterAll(() => {
   vi.unstubAllEnvs();
-  await conn?.close();
 });
 
-beforeEach(async () => {
+beforeEach(() => {
+  graph.instance.reset();
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(NOW);
-  // The handler walks every Project + Sprint in the partition, so each test
-  // needs a clean slate. PartitionStrategy scopes the drop to this file's
-  // partition only — no cross-file leakage.
-  await g.V().drop().next();
 });
 
 afterEach(() => {
@@ -51,50 +42,51 @@ const seedLegacyProject = async ({
   issueIntegrationEnabled = true,
 } = {}) => {
   const id = randomUUID();
-  await g
-    .addV('Project')
-    .property('id', id)
-    .property('name', `P-${id.slice(0, 8)}`)
-    .property('git_provider', 'github')
-    .property('git_repo', gitRepo)
-    .property('agent_cli', 'kiro')
-    .property('issue_integration_enabled', issueIntegrationEnabled ? 'true' : 'false')
-    .property('created_at', NOW.toISOString())
-    .next();
+  graph.instance.seedNode(`PROJECT#${id}`, 'Project', id, {
+    name: `P-${id.slice(0, 8)}`,
+    git_provider: 'github',
+    git_repo: gitRepo,
+    agent_cli: 'kiro',
+    issue_integration_enabled: issueIntegrationEnabled ? 'true' : 'false',
+    created_at: NOW.toISOString(),
+  });
   return id;
 };
 
 const seedLegacySprint = async (projectId, { issueNumber = '17', issueUrl = '' } = {}) => {
   const id = randomUUID();
-  await g
-    .V()
-    .has('Project', 'id', projectId)
-    .as('p')
-    .addV('Sprint')
-    .property('id', id)
-    .property('name', `legacy-${id.slice(0, 8)}`)
-    .property('description', '')
-    .property('phase', 'INCEPTION')
-    .property('sprint_id', id)
-    .property('created_at', NOW.toISOString())
-    .property('issue_number', issueNumber)
-    .property('issue_url', issueUrl)
-    .as('s')
-    .addE('HAS_SPRINT')
-    .from_('p')
-    .to('s')
-    .next();
+  const pScope = `PROJECT#${projectId}`;
+  graph.instance.seedNode(pScope, 'Sprint', id, {
+    name: `legacy-${id.slice(0, 8)}`,
+    description: '',
+    phase: 'INCEPTION',
+    sprint_id: id,
+    created_at: NOW.toISOString(),
+    issue_number: issueNumber,
+    issue_url: issueUrl,
+  });
+  graph.instance.seedEdge(
+    pScope,
+    'HAS_SPRINT',
+    { label: 'Project', id: projectId },
+    { label: 'Sprint', id },
+  );
   return id;
 };
 
 const sprintProperty = async (sprintId, key) => {
-  const r = await g.V().has('Sprint', 'id', sprintId).valueMap().next();
-  return r.value.get(key)?.[0];
+  const sprint = await graph.instance.getNode({ label: 'Sprint', id: sprintId });
+  return sprint?.[key];
 };
 
 const projectTrackerCount = async (projectId) => {
-  const r = await g.V().has('Project', 'id', projectId).out('HAS_TRACKER').count().next();
-  return Number(r.value);
+  const { edges } = await graph.instance.module.getNeighbors({
+    label: 'Project',
+    id: projectId,
+    direction: 'out',
+    edgeLabel: 'HAS_TRACKER',
+  });
+  return edges.length;
 };
 
 describe('handler', () => {
@@ -163,21 +155,20 @@ describe('handler', () => {
   it('skips projects that already have a HAS_TRACKER edge', async () => {
     // Project that's already on the new shape — should not be re-migrated.
     const p = await seedLegacyProject({ gitRepo: 'acme/already' });
-    await g
-      .V()
-      .has('Project', 'id', p)
-      .as('p')
-      .addV('TrackerBinding')
-      .property('id', randomUUID())
-      .property('provider', 'github-issues')
-      .property('instance', 'public')
-      .property('external_project_key', 'acme/already')
-      .property('display_name', 'acme/already')
-      .as('b')
-      .addE('HAS_TRACKER')
-      .from_('p')
-      .to('b')
-      .next();
+    const bindingId = randomUUID();
+    const pScope = `PROJECT#${p}`;
+    graph.instance.seedNode(pScope, 'TrackerBinding', bindingId, {
+      provider: 'github-issues',
+      instance: 'public',
+      external_project_key: 'acme/already',
+      display_name: 'acme/already',
+    });
+    graph.instance.seedEdge(
+      pScope,
+      'HAS_TRACKER',
+      { label: 'Project', id: p },
+      { label: 'TrackerBinding', id: bindingId },
+    );
 
     const result = await handler({});
     expect(result.projects.candidates).toBe(0);

@@ -35,9 +35,10 @@ const {
 } = require('@aws-sdk/lib-dynamodb');
 const { LambdaClient, InvokeCommand } = require('@aws-sdk/client-lambda');
 const { S3Client, GetObjectCommand } = require('@aws-sdk/client-s3');
-const gremlin = require('gremlin');
-const { fromNodeProviderChain } = require('@aws-sdk/credential-providers');
-const { getUrlAndHeaders } = require('gremlin-aws-sigv4/lib/utils');
+// Shared DynamoDB adjacency-list graph client. Vendored into the image next to
+// this file at build time (the Dockerfile copies agents-ecs/graph-ddb.js into
+// /opt/acp-client); reads its table name from process.env.GRAPH_TABLE.
+const graph = require('./graph-ddb');
 const { cleanupMergedTaskBranch } = require('./branch-cleanup');
 const { buildConstructionOrchestratorPrompt } = require('./construction-orchestrator-prompt');
 
@@ -74,17 +75,6 @@ const env = {
 
 const POLL_INTERVAL = 3000;
 const HEARTBEAT_INTERVAL = 30000;
-
-function toNeptuneSignerCredentials(credentials, region) {
-  return {
-    accessKeyId: credentials.accessKeyId,
-    accessKey: credentials.accessKeyId,
-    secretAccessKey: credentials.secretAccessKey,
-    secretKey: credentials.secretAccessKey,
-    sessionToken: credentials.sessionToken,
-    region,
-  };
-}
 
 // Mark this worker as idle, advertising which CLIs it has authenticated.
 async function setIdle() {
@@ -142,44 +132,33 @@ async function saveStatus(executionId, agentType, projectId, status) {
     .catch((e) => console.error('[pool-worker] Failed to write AgentOutputs status:', e.message));
 }
 
-// Update the AgentRun node in Neptune on job completion/failure.
+// Update the AgentRun node in the graph on job completion/failure.
 // This is best-effort — failures are logged but do not crash the worker.
 async function updateAgentRunStatus(job, status) {
   if (!job.sprintId || job.taskId) return; // only top-level agents have AgentRun nodes
-  const neptuneEndpoint = process.env.NEPTUNE_ENDPOINT;
-  if (!neptuneEndpoint) return;
   try {
-    const creds = await fromNodeProviderChain()();
-    const signerCreds = toNeptuneSignerCredentials(creds, env.region);
-    const info = getUrlAndHeaders(neptuneEndpoint, '8182', signerCreds, '/gremlin', 'wss');
-    const conn = new gremlin.driver.DriverRemoteConnection(info.url, { headers: info.headers });
-    const g = gremlin.process.AnonymousTraversalSource.traversal().withRemote(conn);
-    const { cardinality } = gremlin.process;
-    try {
-      await g
-        .V()
-        .has('AgentRun', 'execution_id', job.executionId)
-        .property(cardinality.single, 'status', status)
-        .property(cardinality.single, 'completed_at', new Date().toISOString())
-        .next();
-    } finally {
-      await conn.close();
-    }
+    // AgentRun nodes are keyed in the graph by their own id, but here we only
+    // have the execution_id property, so resolve the node via that property
+    // first (mirrors the old g.V().has('AgentRun','execution_id',...)). If no
+    // node matches, the old Gremlin traversal was a silent no-op — preserve
+    // that by doing nothing.
+    const matches = await graph.findNodes({
+      label: 'AgentRun',
+      property: 'execution_id',
+      value: job.executionId,
+    });
+    if (matches.length === 0) return;
+    await graph.updateNode({
+      label: 'AgentRun',
+      id: matches[0].id,
+      properties: { status, completed_at: new Date().toISOString() },
+    });
   } catch (e) {
     console.error('[pool-worker] Failed to update AgentRun status:', e.message);
   }
 }
 
 const RULES_DIR = '/opt/aidlc-rules';
-
-// Fetch Neptune property value(s) from a vertex valueMap result.
-// Neptune returns each property as an array; this helper unwraps the first element.
-function _neptuneVal(valueMap, key) {
-  if (!valueMap) return '';
-  const raw = valueMap instanceof Map ? valueMap.get(key) : valueMap[key];
-  if (Array.isArray(raw)) return raw[0] ?? '';
-  return raw ?? '';
-}
 
 // Render a rule file from the on-disk source layout into the runtime layout.
 //
@@ -221,59 +200,42 @@ function _safeRulesDest(rulesDir, filename, prefix) {
 }
 
 // Write project-level and task-level steering rule files into the driver's
-// rules directory. Reads steering_docs metadata from Neptune, then fetches
+// rules directory. Reads steering_docs metadata from the graph, then fetches
 // each document from S3 (using the ECS task IAM role) and writes it as
 // `project--{filename}` or `task--{filename}` alongside the platform rules.
 async function writeScopedRules(rulesDir, projectId, taskId) {
-  const neptuneEndpoint = process.env.NEPTUNE_ENDPOINT;
   const artifactsBucket = process.env.ARTIFACTS_BUCKET;
 
-  if (!neptuneEndpoint || !artifactsBucket || !projectId) return;
+  if (!artifactsBucket || !projectId) return;
 
   try {
-    const creds = await fromNodeProviderChain()();
-    creds.region = env.region;
-    const info = getUrlAndHeaders(neptuneEndpoint, '8182', creds, '/gremlin', 'wss');
-    const conn = new gremlin.driver.DriverRemoteConnection(info.url, { headers: info.headers });
-    const g = gremlin.process.AnonymousTraversalSource.traversal().withRemote(conn);
-
     let projectDocs = [];
     let taskDocs = [];
 
-    try {
-      // Load project-level steering docs metadata from Neptune
-      const projectResult = await g
-        .V()
-        .has('Project', 'id', projectId)
-        .valueMap('steering_docs')
-        .next();
-      if (projectResult.value) {
-        const raw = _neptuneVal(projectResult.value, 'steering_docs');
-        if (raw) {
-          try {
-            projectDocs = JSON.parse(raw);
-          } catch {
-            console.error('[pool-worker] Could not parse project steering_docs:', raw);
-          }
-        }
+    // Load project-level steering docs metadata from the graph. The DynamoDB
+    // graph client returns clean node objects with plain scalar properties, so
+    // steering_docs is read directly (no valueMap array unwrap) and parsed.
+    const projectNode = await graph.getNode({ label: 'Project', id: projectId });
+    const projectRaw = projectNode?.steering_docs;
+    if (projectRaw) {
+      try {
+        projectDocs = JSON.parse(projectRaw);
+      } catch {
+        console.error('[pool-worker] Could not parse project steering_docs:', projectRaw);
       }
+    }
 
-      // Load task-level steering docs metadata from Neptune (if taskId provided)
-      if (taskId) {
-        const taskResult = await g.V().has('Task', 'id', taskId).valueMap('steering_docs').next();
-        if (taskResult.value) {
-          const raw = _neptuneVal(taskResult.value, 'steering_docs');
-          if (raw) {
-            try {
-              taskDocs = JSON.parse(raw);
-            } catch {
-              console.error('[pool-worker] Could not parse task steering_docs:', raw);
-            }
-          }
+    // Load task-level steering docs metadata from the graph (if taskId provided)
+    if (taskId) {
+      const taskNode = await graph.getNode({ label: 'Task', id: taskId });
+      const taskRaw = taskNode?.steering_docs;
+      if (taskRaw) {
+        try {
+          taskDocs = JSON.parse(taskRaw);
+        } catch {
+          console.error('[pool-worker] Could not parse task steering_docs:', taskRaw);
         }
       }
-    } finally {
-      await conn.close();
     }
 
     const s3 = new S3Client({ region: env.region });

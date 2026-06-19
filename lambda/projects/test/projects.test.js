@@ -1,64 +1,53 @@
 import { beforeAll, beforeEach, afterAll, afterEach, describe, it, expect, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
-import gremlin from 'gremlin';
-import { PartitionStrategy } from 'gremlin/lib/process/traversal-strategy.js';
 
 const NOW = new Date('2026-01-01T00:00:00.000Z');
 
-// File-level partition: every test in this file shares it.
-const PARTITION = `t-${randomUUID()}`;
-
-let handler;
-let conn;
-let g;
-
-beforeAll(async () => {
-  vi.stubEnv('GREMLIN_PARTITION', PARTITION);
-  // If a developer has AWS_PROFILE set locally, the SDK preempts the env-var
-  // creds planted by globalSetup and tries to resolve the profile via SSO/IMDS,
-  // adding ~1s per getConnection call. Unset for the test process.
-  vi.stubEnv('AWS_PROFILE', undefined);
-  ({ handler } = await import('../index.js'));
-
-  // Direct gremlin connection for seeding non-owner member edges. Uses the
-  // same partition so writes are visible to the handler under test.
-  const url = `ws://${process.env.NEPTUNE_ENDPOINT}:${process.env.GREMLIN_PORT}/gremlin`;
-  conn = new gremlin.driver.DriverRemoteConnection(url);
-  g = gremlin.process.AnonymousTraversalSource.traversal()
-    .withRemote(conn)
-    .withStrategies(
-      new PartitionStrategy({
-        partitionKey: '_partition',
-        writePartition: PARTITION,
-        readPartitions: [PARTITION],
-      }),
-    );
+// The handler delegates all graph access to ../shared/graph-ddb.js. We mock that
+// module with an in-memory adjacency-list fake (see test/graph-ddb-fake.js), so
+// these tests no longer need the Gremlin testcontainer — they exercise the same
+// create/read/update/delete round-trips against the fake. vi.hoisted makes the
+// fake instance available inside the hoisted vi.mock factory.
+const graph = vi.hoisted(() => {
+  return { instance: null };
 });
 
-afterAll(async () => {
+vi.mock('../../shared/graph-ddb.js', async () => {
+  const { createGraphFake } = await import('../../../test/graph-ddb-fake.js');
+  graph.instance = createGraphFake();
+  return graph.instance.module;
+});
+
+let handler;
+
+beforeAll(async () => {
+  ({ handler } = await import('../index.js'));
+});
+
+afterAll(() => {
   vi.unstubAllEnvs();
-  await conn?.close();
 });
 
 // Seeds a HAS_MEMBER edge with the given role. The handler only ever creates
 // 'owner' edges, so this is the only path to exercise admin/member branches.
+// Mirrors the project-scoped User node + HAS_MEMBER edge the handler writes.
 const addMember = async (projectId, sub, role) => {
-  const userExists = await g.V().has('User', 'id', sub).hasNext();
-  if (!userExists) {
-    await g.addV('User').property('id', sub).property('email', `${sub}@x`).next();
+  const g = graph.instance;
+  const pScope = `PROJECT#${projectId}`;
+  if (!(await g.getNode({ label: 'User', id: sub }))) {
+    g.seedNode(pScope, 'User', sub, { email: `${sub}@x` });
   }
-  await g
-    .V()
-    .has('Project', 'id', projectId)
-    .addE('HAS_MEMBER')
-    .property('role', role)
-    .to(gremlin.process.statics.V().has('User', 'id', sub))
-    .next();
+  g.seedEdge(
+    pScope,
+    'HAS_MEMBER',
+    { label: 'Project', id: projectId },
+    { label: 'User', id: sub },
+    { role },
+  );
 };
 
 beforeEach(() => {
-  // Pin Date so we can assert createdAt exactly. Don't fake setTimeout/etc —
-  // gremlin's WebSocket driver uses real timers internally.
+  graph.instance.reset();
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(NOW);
 });
@@ -648,27 +637,22 @@ describe('method routing', () => {
 // only. Idempotent: a re-run on an already-migrated project applies nothing.
 // The bulk admin lambda lives at lambda/migrate-tracker-fields.
 describe('POST /projects/:id/migrate-tracker', () => {
-  // Helper to seed a sprint vertex on the legacy shape (no tracker_*).
+  // Helper to seed a Sprint node on the legacy shape (no tracker_*), with the
+  // project-scoped HAS_SPRINT edge the migration walks back through.
   const seedLegacySprint = async (projectId) => {
     const id = randomUUID();
-    await g
-      .V()
-      .has('Project', 'id', projectId)
-      .as('p')
-      .addV('Sprint')
-      .property('id', id)
-      .property('name', 'legacy')
-      .property('description', '')
-      .property('phase', 'INCEPTION')
-      .property('sprint_id', id)
-      .property('created_at', NOW.toISOString())
-      .property('issue_number', '17')
-      .property('issue_url', 'https://github.com/acme/widgets/issues/17')
-      .as('s')
-      .addE('HAS_SPRINT')
-      .from_('p')
-      .to('s')
-      .next();
+    const g = graph.instance;
+    const pScope = `PROJECT#${projectId}`;
+    g.seedNode(pScope, 'Sprint', id, {
+      name: 'legacy',
+      description: '',
+      phase: 'INCEPTION',
+      sprint_id: id,
+      created_at: NOW.toISOString(),
+      issue_number: '17',
+      issue_url: 'https://github.com/acme/widgets/issues/17',
+    });
+    g.seedEdge(pScope, 'HAS_SPRINT', { label: 'Project', id: projectId }, { label: 'Sprint', id });
     return id;
   };
 
@@ -713,13 +697,12 @@ describe('POST /projects/:id/migrate-tracker', () => {
       }),
     ]);
 
-    // Sprint vertex now has tracker_provider set (verified via Gremlin).
-    const sprint = await g.V().has('Sprint', 'id', sprintId).valueMap().next();
-    const get = (k) => sprint.value.get(k)?.[0];
-    expect(get('tracker_provider')).toBe('github-issues');
-    expect(get('tracker_instance')).toBe('public');
-    expect(get('tracker_external_project_key')).toBe('acme/widgets');
-    expect(get('tracker_resource_id')).toBe('17');
+    // Sprint node now has tracker_provider set (verified via the graph fake).
+    const sprint = await graph.instance.getNode({ label: 'Sprint', id: sprintId });
+    expect(sprint.tracker_provider).toBe('github-issues');
+    expect(sprint.tracker_instance).toBe('public');
+    expect(sprint.tracker_external_project_key).toBe('acme/widgets');
+    expect(sprint.tracker_resource_id).toBe('17');
   });
 
   it('is idempotent: re-running applies nothing', async () => {
@@ -880,34 +863,28 @@ describe('GET /projects[/{id}] legacy tracker synthesis', () => {
 // project endpoint and the bulk CLI lambda. Whole-graph assertions are only
 // stable on a clean partition, so this block drops data between tests.
 describe('admin tracker-migration routes', () => {
-  beforeEach(async () => {
+  beforeEach(() => {
     // Each admin test asserts whole-graph counts, so leftovers from earlier
-    // tests in this file (which share the same partition) would skew the
-    // numbers. Confined to this describe so the per-project tests above
-    // keep their own state model.
-    await g.V().drop().next();
+    // tests in this file would skew the numbers. The top-level beforeEach
+    // already resets the fake; this is a defensive re-reset confined to this
+    // describe so the per-project tests above keep their own state model.
+    graph.instance.reset();
   });
 
   const seedLegacySprint = async (projectId) => {
     const id = randomUUID();
-    await g
-      .V()
-      .has('Project', 'id', projectId)
-      .as('p')
-      .addV('Sprint')
-      .property('id', id)
-      .property('name', 'legacy')
-      .property('description', '')
-      .property('phase', 'INCEPTION')
-      .property('sprint_id', id)
-      .property('created_at', NOW.toISOString())
-      .property('issue_number', '17')
-      .property('issue_url', 'https://github.com/acme/widgets/issues/17')
-      .as('s')
-      .addE('HAS_SPRINT')
-      .from_('p')
-      .to('s')
-      .next();
+    const g = graph.instance;
+    const pScope = `PROJECT#${projectId}`;
+    g.seedNode(pScope, 'Sprint', id, {
+      name: 'legacy',
+      description: '',
+      phase: 'INCEPTION',
+      sprint_id: id,
+      created_at: NOW.toISOString(),
+      issue_number: '17',
+      issue_url: 'https://github.com/acme/widgets/issues/17',
+    });
+    g.seedEdge(pScope, 'HAS_SPRINT', { label: 'Project', id: projectId }, { label: 'Sprint', id });
     return id;
   };
 

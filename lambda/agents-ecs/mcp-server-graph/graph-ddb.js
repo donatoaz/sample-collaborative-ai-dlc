@@ -383,6 +383,56 @@ async function deleteNode({ label, id }) {
 }
 
 /**
+ * Delete a node AND its incident edge items. Locates the node via GSI1 to recover
+ * its scopeId, deletes the node item, then queries its scope partition for every
+ * EOUT#<id># and EIN#<id># edge item and deletes those too. No-op if the node is
+ * absent.
+ *
+ * Unlike Gremlin's drop(), which implicitly removes incident edges on a vertex
+ * drop, DynamoDB stores node and edge items independently, so the incident edges
+ * must be removed explicitly. Per-project (and per-sprint) ownership means all of
+ * a node's edges live in its own scope partition, so the cleanup is bounded to a
+ * single partition.
+ */
+async function deleteNodeWithEdges({ label, id }) {
+  const raw = await getRawNode({ label, id });
+  if (!raw) return;
+  const scopeId = raw.scopeId;
+
+  await ddb.send(
+    new DeleteCommand({
+      TableName: tableName(),
+      Key: { scopeId, sortKey: raw.sortKey },
+    }),
+  );
+
+  const edgeItems = [];
+  for (const prefix of [`EOUT#${id}#`, `EIN#${id}#`]) {
+    edgeItems.push(
+      ...(await queryAll({
+        TableName: tableName(),
+        KeyConditionExpression: 'scopeId = :s AND begins_with(sortKey, :sk)',
+        ExpressionAttributeValues: { ':s': scopeId, ':sk': prefix },
+      })),
+    );
+  }
+
+  // BatchWrite caps at 25 requests per call.
+  for (let i = 0; i < edgeItems.length; i += 25) {
+    const batch = edgeItems.slice(i, i + 25);
+    await ddb.send(
+      new BatchWriteCommand({
+        RequestItems: {
+          [tableName()]: batch.map((item) => ({
+            DeleteRequest: { Key: { scopeId, sortKey: item.sortKey } },
+          })),
+        },
+      }),
+    );
+  }
+}
+
+/**
  * Create a directed edge, written as TWO items (forward EOUT + reverse EIN) via a
  * single BatchWrite so both endpoints are queryable by begins_with.
  *
@@ -403,6 +453,52 @@ async function addEdge({ scope, edgeLabel, from, to, properties = {} }) {
     fromLabel: from.label,
     toLabel: to.label,
     ...properties,
+  };
+  const forward = { ...common, sortKey: edgeOutKey(from.id, edgeLabel, to.id) };
+  const reverse = { ...common, sortKey: edgeInKey(to.id, edgeLabel, from.id) };
+
+  await ddb.send(
+    new BatchWriteCommand({
+      RequestItems: {
+        [tableName()]: [{ PutRequest: { Item: forward } }, { PutRequest: { Item: reverse } }],
+      },
+    }),
+  );
+}
+
+/**
+ * Update the properties on an EXISTING edge. Reads the forward edge item to
+ * recover its stored shape (including fromLabel/toLabel), merges the supplied
+ * properties over it, and re-puts BOTH items (forward EOUT + reverse EIN) via a
+ * single BatchWrite so the two items stay identical to what addEdge writes.
+ * Idempotent; no-op if the edge does not exist. Supports HAS_MEMBER role changes.
+ *
+ * @param {object} arg
+ * @param {object} arg.scope     edge scope ({ sprintId } | { projectId } | { scopeId })
+ * @param {string} arg.edgeLabel
+ * @param {object} arg.from      { label, id }
+ * @param {object} arg.to        { label, id }
+ * @param {object} [arg.properties]
+ */
+async function updateEdge({ scope, edgeLabel, from, to, properties = {} }) {
+  const scopeId = scopeIdFor(scope);
+  const existing = await ddb.send(
+    new GetCommand({
+      TableName: tableName(),
+      Key: { scopeId, sortKey: edgeOutKey(from.id, edgeLabel, to.id) },
+    }),
+  );
+  if (!existing.Item) return;
+
+  const merged = { ...existing.Item, ...properties };
+  const common = {
+    ...merged,
+    scopeId,
+    edgeLabel,
+    fromId: from.id,
+    toId: to.id,
+    fromLabel: from.label,
+    toLabel: to.label,
   };
   const forward = { ...common, sortKey: edgeOutKey(from.id, edgeLabel, to.id) };
   const reverse = { ...common, sortKey: edgeInKey(to.id, edgeLabel, from.id) };
@@ -452,7 +548,9 @@ module.exports = {
   addNode,
   updateNode,
   deleteNode,
+  deleteNodeWithEdges,
   addEdge,
+  updateEdge,
   dropEdge,
   // internal helpers (exported for testing / advanced callers)
   _internal: {

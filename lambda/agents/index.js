@@ -695,16 +695,11 @@ exports.handler = async (event) => {
           projectCliModels = parseCliModels(project.cli_models || '{}');
         }
         // Fetch all Repository nodes linked to the project (multi-repo support).
-        //
-        // MIGRATION BLOCKER: Repository nodes and the HAS_REPO edge are written
-        // by the projects lambda, which has NOT been migrated to the DynamoDB
-        // graph store yet (it still uses Gremlin/Neptune). Neither `Repository`
-        // nor `HAS_REPO` appear in the graph-ddb schema's node/edge label lists
-        // (see docs/concepts/graph-store-migration.md). The getNeighbors call
-        // below is the correct query and WILL return repos once projects is
-        // migrated, but until then no Repository nodes exist in DynamoDB, so
-        // `gitRepos` will be empty and the code falls back to `project.git_repo`
-        // (the primary repo) below — preserving the original behavior.
+        // The projects lambda writes these Repository nodes + HAS_REPO edges to
+        // the DynamoDB graph store (now migrated), so this read is authoritative.
+        // `project.git_repo` is still used as the fallback below when a project
+        // has no Repository nodes yet (e.g. created without a gitRepo) — that
+        // path is still semantically needed, so it is preserved.
         const { nodes: repoNodes } = await getNeighbors({
           label: 'Project',
           id: projectId,

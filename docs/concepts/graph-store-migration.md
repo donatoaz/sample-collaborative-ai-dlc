@@ -70,12 +70,16 @@ Node labels (from the MCP server whitelist):
 
 `Project`, `Sprint`, `Requirement`, `UserStory`, `Task`, `CodeFile`, `Review`,
 `Question`, `GeneralInfo`, `PullRequest`, `PRGroup`, `AgentRun`, plus `User`
-and `TimelineEvent` (created by REST Lambdas, outside the MCP whitelist).
+and `TimelineEvent` (created by REST Lambdas, outside the MCP whitelist), plus
+the project-owned `Repository`, `TrackerBinding`, and `Artifact` nodes (all
+project-scoped, created by REST Lambdas outside the MCP whitelist).
 
 Edge labels: `HAS_SPRINT`, `CONTAINS`, `HAS_REVIEW`, `HAS_PR`, `HAS_PR_GROUP`,
 `GROUPS`, `BREAKS_INTO`, `IMPLEMENTED_BY`, `REVIEWS`, `VALIDATES`, `INFLUENCES`,
 `CARRIED_FROM`, `DEPENDS_ON`, `RELATES_TO`, `HAS_AGENT_RUN`, plus `HAS_MEMBER`
-(Project to User) and `HAS_TIMELINE_EVENT` (Sprint to TimelineEvent).
+(Project to User) and `HAS_TIMELINE_EVENT` (Sprint to TimelineEvent), plus the
+project-scoped `HAS_REPO` (Project to Repository), `HAS_TRACKER` (Project to
+TrackerBinding), and `HAS_ARTIFACT` (Project to Artifact).
 
 Every artifact is anchored to a **scope**: sprint-contained artifacts carry a
 `sprint_id`; project-level nodes (`Sprint`, `User`, repos) and the `Project`
@@ -105,7 +109,8 @@ Scope assignment:
   `RELATES_TO`, `HAS_REVIEW`, `HAS_PR`, `HAS_PR_GROUP`, `GROUPS`,
   `HAS_AGENT_RUN`, `HAS_TIMELINE_EVENT`).
 - **Project-scoped** (`scopeId = PROJECT#<project_id>`): `Project`, `Sprint`,
-  `User`, and the cross-cutting edges `HAS_SPRINT`, `HAS_MEMBER`, `HAS_REPO`,
+  `User`, `Repository`, `TrackerBinding`, `Artifact`, and the cross-cutting
+  edges `HAS_SPRINT`, `HAS_MEMBER`, `HAS_REPO`, `HAS_TRACKER`, `HAS_ARTIFACT`,
   `CARRIED_FROM`.
 
 ### Item shapes
@@ -145,23 +150,53 @@ and any edge properties.
 
 ### Access-pattern mapping
 
-| Operation                             | Today (Gremlin)                             | DynamoDB                                                                                        |
-| ------------------------------------- | ------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| `get_node(label, id)`                 | `g.V().has(label,'id',id)`                  | GetItem on GSI1 `nodeKey = <label>#<id>`                                                        |
-| `list_nodes(sprintId, label)`         | `Sprint.out(EDGE).hasLabel(label)`          | Query PK `SPRINT#<sprintId>`, SK `begins_with NODE#<label>#`                                    |
-| `get_sprint_graph(sprintId)`          | `Sprint.union(out ...).bothE()`             | Query PK `SPRINT#<sprintId>` (nodes = `NODE#`, edges = `EOUT#`) + GSI1 fetch of the Sprint node |
-| `get_neighbors(label, id, dir, edge)` | `g.V().has(...).out/in/both(edge)`          | resolve scope via GSI1, then Query SK `begins_with EOUT#<id>#` and/or `EIN#<id>#`               |
-| `find_nodes(label, prop, value)`      | `g.V().hasLabel(label).has(prop,value)`     | Query GSI2 PK `<label>`, filter `prop = value` app-side                                         |
-| `get_dependency_chain(reqId)`         | four chained single-hops                    | four neighbour Queries (unchanged shape)                                                        |
-| `get_unblocked_tasks(sprintId)`       | task list + DEPENDS_ON list                 | two Queries, unblocked set computed app-side (unchanged)                                        |
-| project to sprints                    | `Project.out('HAS_SPRINT')`                 | Query PK `PROJECT#<projectId>`, SK `begins_with EOUT#<projectId>#HAS_SPRINT#`                   |
-| membership check                      | `Project.out('HAS_MEMBER').has('User',...)` | GetItem on the `EOUT#<projectId>#HAS_MEMBER#<userId>` item                                      |
-| `add_node` / `update_node`            | `addV` / `property`                         | PutItem / UpdateItem on the node item                                                           |
-| `add_edge`                            | `addE`                                      | BatchWrite the forward + reverse edge items                                                     |
-| delete node / drop edge               | `drop()`                                    | DeleteItem(s)                                                                                   |
+| Operation                             | Today (Gremlin)                              | DynamoDB                                                                                        |
+| ------------------------------------- | -------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `get_node(label, id)`                 | `g.V().has(label,'id',id)`                   | GetItem on GSI1 `nodeKey = <label>#<id>`                                                        |
+| `list_nodes(sprintId, label)`         | `Sprint.out(EDGE).hasLabel(label)`           | Query PK `SPRINT#<sprintId>`, SK `begins_with NODE#<label>#`                                    |
+| `get_sprint_graph(sprintId)`          | `Sprint.union(out ...).bothE()`              | Query PK `SPRINT#<sprintId>` (nodes = `NODE#`, edges = `EOUT#`) + GSI1 fetch of the Sprint node |
+| `get_neighbors(label, id, dir, edge)` | `g.V().has(...).out/in/both(edge)`           | resolve scope via GSI1, then Query SK `begins_with EOUT#<id>#` and/or `EIN#<id>#`               |
+| `find_nodes(label, prop, value)`      | `g.V().hasLabel(label).has(prop,value)`      | Query GSI2 PK `<label>`, filter `prop = value` app-side                                         |
+| `get_dependency_chain(reqId)`         | four chained single-hops                     | four neighbour Queries (unchanged shape)                                                        |
+| `get_unblocked_tasks(sprintId)`       | task list + DEPENDS_ON list                  | two Queries, unblocked set computed app-side (unchanged)                                        |
+| project to sprints                    | `Project.out('HAS_SPRINT')`                  | Query PK `PROJECT#<projectId>`, SK `begins_with EOUT#<projectId>#HAS_SPRINT#`                   |
+| membership check                      | `Project.out('HAS_MEMBER').has('User',...)`  | GetItem on the `EOUT#<projectId>#HAS_MEMBER#<userId>` item                                      |
+| `add_node` / `update_node`            | `addV` / `property`                          | PutItem / UpdateItem on the node item                                                           |
+| `add_edge`                            | `addE`                                       | BatchWrite the forward + reverse edge items                                                     |
+| `update_edge`                         | `addE`/`property` on an existing edge        | re-put both edge items with merged properties                                                   |
+| drop edge                             | `drop()` on an edge                          | DeleteItem on both edge items                                                                   |
+| delete node (edges dropped already)   | `drop()` on a vertex                         | DeleteItem on the node item                                                                     |
+| delete node with incident edges       | `drop()` on a vertex (implicit edge cleanup) | DeleteItem node item + Query/DeleteItem all `EOUT#<id>#` / `EIN#<id>#` edges in its partition   |
 
 Every read is a single GetItem or a single partition Query. No operation
 requires a scan, a cross-partition join, or a multi-hop traversal.
+
+### Behavioral changes from Neptune
+
+Two semantics differ from the Gremlin model and are fixed here so callers can
+rely on them.
+
+- **Repositories are per-project owned.** In the old Neptune model a
+  `Repository` vertex could be shared across projects, so `HAS_REPO` was
+  ref-counted: dropping the edge from one project left the shared vertex (and
+  any other project's edge) in place, and the vertex was only deleted once its
+  last incident `HAS_REPO` edge went away. The DynamoDB model drops the
+  sharing: each project owns its own `Repository` node under
+  `PROJECT#<projectId>` (the same applies to the new `TrackerBinding` and
+  `Artifact` nodes). There is no ref-counting — deleting a project drops that
+  project's own repo/tracker/artifact nodes and their edges directly, and no
+  other project is affected because no node is shared.
+- **Deleting a node must remove its incident edges.** Gremlin's `drop()` on a
+  vertex implicitly removes every edge touching it. DynamoDB has no such
+  cascade: node items and edge items are independent rows, so deleting the node
+  item alone would orphan its `EOUT#<id>#` and `EIN#<id>#` edge items. The
+  client therefore exposes `deleteNodeWithEdges`, which deletes the node item
+  and then queries the node's scope partition for all `EOUT#<id>#` and
+  `EIN#<id>#` edge items and deletes them too. Because ownership is
+  per-project (and per-sprint for sprint-scoped nodes), every one of a node's
+  incident edges lives in that node's own scope partition, so the cleanup is
+  bounded to a single partition. `deleteNode` is left unchanged for callers
+  that have already dropped a node's edges explicitly with `dropEdge`.
 
 ## The shared graph client
 
