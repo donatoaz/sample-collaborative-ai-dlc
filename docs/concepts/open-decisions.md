@@ -91,7 +91,7 @@ accepted as a tolerable casualty).
 
 ## D3 — Data backfill from Neptune to DynamoDB
 
-**Status:** Open
+**Status:** Decided — clean cutover, no backfill (Phase 4 is a no-op).
 
 ### Summary
 
@@ -122,6 +122,16 @@ lost on migration.
 ### Open questions
 
 Are there deployments with graph data that must survive the migration?
+
+### Resolution
+
+Confirmed (2026-06-19) there is no graph data in any live deployment at cutover
+time — the validation account is greenfield and no production instance carries
+in-flight sprint data worth preserving. **Phase 4 is therefore a no-op:** no
+export/backfill script is built. New deployments start with an empty DynamoDB
+graph table and operators re-run inception. If a future deployment ever needs to
+preserve existing Neptune data, the backfill described above (export traversal ->
+BatchWrite node + dual edge items) would have to be built at that point.
 
 ## D4 — `find_nodes` selectivity and GSI design
 

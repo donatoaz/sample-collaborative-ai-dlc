@@ -227,9 +227,10 @@ Neptune cluster is only removed once its replacement is proven.
    the client. Convert the integration tests from the Gremlin testcontainer to
    DynamoDB mocks. Drop the `gremlin` / `gremlin-aws-sigv4` dependencies and
    the esbuild CommonJS banner they required.
-4. **Phase 4 — data migration.** Run a one-time export of the live Neptune
-   graph into the table (see the open-decisions doc for whether a backfill is
-   required at all for the sample deployment).
+4. **Phase 4 — data migration. No-op (decided).** Clean cutover: there is no
+   live graph data to preserve, so no export/backfill is built. New deployments
+   start with an empty table and operators re-run inception. See D3 in the
+   open-decisions doc for the rationale.
 5. **Phase 5 — decommission.** Remove the Neptune module, its endpoint env
    vars and IAM, de-VPC the CRUD Lambdas that were only in the VPC for Neptune,
    and remove the NAT gateways. Tracked separately because it is destructive
