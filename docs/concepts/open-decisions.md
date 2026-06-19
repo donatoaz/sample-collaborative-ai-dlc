@@ -170,41 +170,88 @@ statically determinable — needs runtime observation.
 
 ## D5 — NAT gateway removal and Cognito JWKS reachability
 
-**Status:** Open
+**Status:** Decided (split) — **(a) de-VPC the CRUD Lambdas: GO, no JWKS risk.
+(b) Drop NAT: BLOCKED — two Fargate services still pin it, not one.**
 
 ### Summary
 
-Removing Neptune lets the CRUD Lambdas leave the VPC and lets the NAT gateways
-be removed (~$32-64/mo). The surviving VPC tenant is the Yjs Fargate task,
-whose only outbound needs are CloudWatch Logs and Cognito JWKS. Logs is solved
-with an interface VPC endpoint; Cognito JWKS is a public HTTPS endpoint, not an
-interface-endpoint service.
+Investigated 2026-06-19 (read-only, against the actual Terraform + Lambda code).
+The investigation overturned a premise this decision and the plan were built on,
+so it splits into two independent parts:
 
-### Motivation
+- **(a) De-VPC the 16 VPC-attached Lambdas — safe, and the "Cognito JWKS
+  reachability" risk does not apply to them at all.** The REST API does NOT
+  verify JWTs in-Lambda; API Gateway's `COGNITO_USER_POOLS` authorizer
+  (`terraform/modules/api/main.tf:18-22`) validates tokens out-of-band, and the
+  CRUD Lambdas receive pre-validated claims via
+  `event.requestContext.authorizer.claims`. They make **zero** JWKS/Cognito
+  outbound calls. Their only data deps (DynamoDB, S3) are served by the existing
+  **gateway** VPC endpoints (`terraform/modules/networking/vpc-endpoints/main.tf`),
+  which work without NAT. So they can leave the VPC cleanly; they don't even need
+  the internet they'd regain.
 
-This is the networking cost win, but it must not break JWT verification in the
-Yjs server.
+- **(b) Dropping NAT is blocked by BOTH remaining Fargate services, not just
+  Yjs.** The plan's note ("de-VPC the Lambdas → only Yjs left in VPC → drop NAT")
+  **overlooked the ECS agent pool**, which also runs in private subnets with
+  `assignPublicIp: DISABLED` (`lambda/agents/index.js:227-232`) and depends on
+  NAT for ECR pulls, Bedrock, SSM, CloudWatch Logs, and arbitrary agent-CLI HTTPS
+  (git/npm/MCP). That egress set cannot be fully covered by interface endpoints.
 
 ### Detailed design
 
-De-VPC the Lambdas that were in the VPC only for Neptune; add an interface
-endpoint for CloudWatch Logs; validate the Yjs task can still fetch the Cognito
-JWKS without NAT before removing it.
+Two interface endpoints (`com.amazonaws.<region>.cognito-idp`, CloudWatch Logs)
+do **not** exist today; the only VPC endpoints are the S3 + DynamoDB gateway
+endpoints. There is no `cognito-idp` interface endpoint, and Cognito JWKS is a
+public HTTPS endpoint that is **not** offered as an interface-endpoint service —
+so any in-VPC JWKS fetch genuinely needs NAT (or public egress).
+
+What pins NAT after Neptune is removed and the Lambdas leave the VPC:
+
+1. **ECS agent pool** (`terraform/modules/compute/agents`) — the largest NAT
+   consumer. Goes away from the VPC **only when workstream 1 (ECS → AgentCore)
+   lands** — AgentCore runs the agent off-VPC, so this is gated on **D1**, not D5.
+2. **Yjs server** (`terraform/modules/realtime/yjs-server`) — private subnets,
+   `assign_public_ip = false`; needs ECR + CloudWatch Logs + a **Cognito JWKS**
+   fetch (`lambda/yjs-server/server.js:33`, `aws-jwt-verify`). Gated on **D8**
+   (Yjs is deferred).
+
+### Decision
+
+- **Phase 5 de-VPC step proceeds now** for the 16 Lambdas (15 in
+  `terraform/modules/api/lambda/main.tf` + the agents orchestrator in
+  `agents.tf`): remove `vpc_config`, the Neptune SG, and the now-dead
+  `NEPTUNE_ENDPOINT` env / `neptune_statement` IAM. No JWKS work needed.
+- **NAT gateways CANNOT be dropped under D5 alone.** Full NAT removal is gated on
+  **both** workstream 1 (D1, removes the agent pool from the VPC) **and** the Yjs
+  decision (D8). Until then, NAT stays.
 
 ### Alternatives considered
 
-Keep one NAT gateway solely for the Yjs task's JWKS fetch (cheaper than today's
-two in prod, but not zero). Or cache/proxy the JWKS.
+Keep a single NAT gateway as the interim state (still cheaper than prod's two)
+once the Lambdas and Neptune are gone but the two Fargate services remain. Or,
+for Yjs specifically, cache/proxy the JWKS or pin it to a public subnet — revisit
+under D8. For the agent pool, interface endpoints (ecr.api, ecr.dkr, logs, ssm,
+bedrock-runtime) would cover most egress but not arbitrary agent-CLI HTTPS, so
+NAT-or-public-egress is effectively required while it stays in-VPC.
 
 ### Breaking changes
 
-If JWKS becomes unreachable, Yjs JWT verification fails. Must be validated
-first.
+The de-VPC step itself is non-breaking for the Lambdas (auth is at API Gateway;
+data over gateway endpoints). Dropping NAT prematurely WOULD break: ECS agent
+task startup (ECR/Bedrock/SSM) and Yjs JWT verification (JWKS) — hence NAT is
+retained until D1 and D8 are resolved.
 
 ### Open questions
 
-Confirm the Yjs task's exact outbound dependencies and a NAT-less path for
-JWKS. This is the one gotcha that gates Phase 5.
+Resolved. Residual items belong to other decisions: agent-pool VPC exit → D1;
+Yjs egress / NAT-less JWKS path → D8.
+
+### Governance note
+
+ARCC was not queried (the `search_arcc` MCP server was unavailable this session);
+standard security practices applied. The de-VPC change reduces network exposure
+(fewer ENIs, Lambdas leave private subnets) and does not weaken the API Gateway
+Cognito authorizer, which remains the auth enforcement point.
 
 ## D6 — Production DynamoDB capacity mode
 
