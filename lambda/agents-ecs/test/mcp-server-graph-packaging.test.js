@@ -31,4 +31,15 @@ describe('mcp-server-graph image packaging', () => {
       expect(mcpCopyLine).toContain(`mcp-server-graph/${file}`);
     }
   });
+
+  it('keeps the vendored graph-ddb.js byte-identical to the canonical lambda/shared copy', () => {
+    // The ECS image cannot see lambda/shared at runtime, so graph-ddb.js is vendored
+    // as a sibling of the MCP server. This guard prevents the two copies from drifting.
+    const vendored = readFileSync(
+      new URL('../mcp-server-graph/graph-ddb.js', import.meta.url),
+      'utf8',
+    );
+    const canonical = readFileSync(new URL('../../shared/graph-ddb.js', import.meta.url), 'utf8');
+    expect(vendored).toBe(canonical);
+  });
 });

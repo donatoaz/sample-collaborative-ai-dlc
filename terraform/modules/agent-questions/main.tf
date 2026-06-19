@@ -38,6 +38,11 @@ resource "aws_iam_role_policy" "submit_question" {
       },
       {
         Effect   = "Allow"
+        Action   = ["dynamodb:GetItem", "dynamodb:Query", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem", "dynamodb:BatchWriteItem"]
+        Resource = [var.graph_table_arn, "${var.graph_table_arn}/index/*"]
+      },
+      {
+        Effect   = "Allow"
         Action   = ["dynamodb:Query"]
         Resource = "${var.connections_table_arn}/index/*"
       },
@@ -68,6 +73,10 @@ module "submit_question_lambda" {
     {
       path             = "${path.module}/../../../lambda/submit-question"
       npm_requirements = true
+    },
+    {
+      path          = "${path.module}/../../../lambda/shared"
+      prefix_in_zip = "shared"
     }
   ]
 
@@ -77,6 +86,7 @@ module "submit_question_lambda" {
   environment_variables = {
     QUESTIONS_TABLE    = var.agent_questions_table_name
     CONNECTIONS_TABLE  = var.connections_table_name
+    GRAPH_TABLE        = var.graph_table_name
     WEBSOCKET_ENDPOINT = replace(var.websocket_api_endpoint, "wss://", "https://")
   }
 

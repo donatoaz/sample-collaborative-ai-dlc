@@ -147,6 +147,18 @@ variable "agent_pool_table_arn" {
   default     = ""
 }
 
+variable "graph_table_name" {
+  description = "DynamoDB graph store table name (Phase 1 of the Neptune to DynamoDB migration; consumed by the MCP graph server)"
+  type        = string
+  default     = ""
+}
+
+variable "graph_table_arn" {
+  description = "DynamoDB graph store table ARN (scoped IAM permission for the agent ECS task role)"
+  type        = string
+  default     = ""
+}
+
 variable "pool_size" {
   description = "Number of warm pool workers to keep running"
   type        = number

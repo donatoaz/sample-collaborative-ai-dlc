@@ -36,6 +36,11 @@ resource "aws_iam_role_policy" "answer_lambda" {
         Action   = ["dynamodb:GetItem", "dynamodb:UpdateItem"]
         Resource = var.agent_questions_table_arn
       },
+      {
+        Effect   = "Allow"
+        Action   = ["dynamodb:GetItem", "dynamodb:Query", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem", "dynamodb:BatchWriteItem"]
+        Resource = [var.graph_table_arn, "${var.graph_table_arn}/index/*"]
+      },
       # states:SendTaskSuccess / SendTaskFailure must use Resource = "*" per AWS IAM service
       # authorization reference — these actions do not support resource-level permissions
       # (the target task token is opaque). Scoping is achieved via the execution context:
@@ -71,6 +76,10 @@ module "answer_question_lambda" {
   source_path = [
     {
       path = "${path.module}/../../../lambda/answer-question"
+    },
+    {
+      path          = "${path.module}/../../../lambda/shared"
+      prefix_in_zip = "shared"
     }
   ]
 
@@ -79,6 +88,7 @@ module "answer_question_lambda" {
 
   environment_variables = {
     QUESTIONS_TABLE = var.agent_questions_table_name
+    GRAPH_TABLE     = var.graph_table_name
   }
 
   tags = var.tags

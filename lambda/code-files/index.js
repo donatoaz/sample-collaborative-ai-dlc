@@ -1,55 +1,43 @@
-const gremlin = require('gremlin');
 const { randomUUID } = require('crypto');
-const { fromNodeProviderChain } = require('@aws-sdk/credential-providers');
-const { getUrlAndHeaders } = require('gremlin-aws-sigv4/lib/utils');
 const { buildResponse } = require('./shared/response');
+const {
+  getNode,
+  listNodes,
+  addNode,
+  updateNode,
+  deleteNode,
+  addEdge,
+} = require('./shared/graph-ddb');
 
-const DriverRemoteConnection = gremlin.driver.DriverRemoteConnection;
-const traversal = gremlin.process.AnonymousTraversalSource.traversal;
-const { cardinality } = gremlin.process;
+// Multi-tenant partitioning (the Gremlin PartitionStrategy / GREMLIN_PARTITION)
+// is deferred — the DynamoDB graph store does not replicate it. See the graph
+// migration open-decisions doc (D7).
 
-const getConnection = async () => {
-  const host = process.env.NEPTUNE_ENDPOINT;
-  const credentials = await fromNodeProviderChain()();
-  credentials.region = process.env.AWS_REGION || 'us-east-1';
-  const connInfo = getUrlAndHeaders(host, '8182', credentials, '/gremlin', 'wss');
-  return new DriverRemoteConnection(connInfo.url, { headers: connInfo.headers });
-};
-
-const mapCodeFile = (v) => ({
-  id: v.get('id')?.[0] || '',
-  filePath: v.get('file_path')?.[0] || '',
-  repository: v.get('repository')?.[0] || '',
-  commitRef: v.get('commit_ref')?.[0] || '',
-  summary: v.get('summary')?.[0] || '',
-  sprintId: v.get('sprint_id')?.[0] || '',
+const mapCodeFile = (n) => ({
+  id: n.id || '',
+  filePath: n.file_path || '',
+  repository: n.repository || '',
+  commitRef: n.commit_ref || '',
+  summary: n.summary || '',
+  sprintId: n.sprint_id || '',
 });
 
 exports.handler = async (event) => {
   const res = buildResponse(event);
   if (event.httpMethod === 'OPTIONS') return res(200, {});
 
-  let conn;
   try {
-    conn = await getConnection();
-    const g = traversal().withRemote(conn);
     const { httpMethod, pathParameters, body } = event;
     const { sprintId, codeFileId } = pathParameters || {};
 
     switch (httpMethod) {
       case 'GET': {
         if (codeFileId) {
-          const r = await g.V().has('CodeFile', 'id', codeFileId).valueMap().next();
-          if (!r.value) return res(404, { error: 'Code file not found' });
-          return res(200, mapCodeFile(r.value));
+          const cf = await getNode({ label: 'CodeFile', id: codeFileId });
+          if (!cf) return res(404, { error: 'Code file not found' });
+          return res(200, mapCodeFile(cf));
         }
-        const list = await g
-          .V()
-          .has('Sprint', 'id', sprintId)
-          .out('CONTAINS')
-          .hasLabel('CodeFile')
-          .valueMap()
-          .toList();
+        const list = await listNodes({ sprintId, label: 'CodeFile' });
         return res(200, list.map(mapCodeFile));
       }
 
@@ -57,50 +45,42 @@ exports.handler = async (event) => {
         const data = JSON.parse(body);
         const id = randomUUID();
 
-        await g
-          .V()
-          .has('Sprint', 'id', sprintId)
-          .as('s')
-          .addV('CodeFile')
-          .property('id', id)
-          .property('file_path', data.filePath)
-          .property('repository', data.repository || '')
-          .property('commit_ref', data.commitRef || '')
-          .property('summary', data.summary || '')
-          .property('sprint_id', sprintId)
-          .as('cf')
-          .addE('CONTAINS')
-          .from_('s')
-          .to('cf')
-          .next();
+        await addNode({
+          scope: { sprintId },
+          label: 'CodeFile',
+          id,
+          properties: {
+            file_path: data.filePath,
+            repository: data.repository || '',
+            commit_ref: data.commitRef || '',
+            summary: data.summary || '',
+            sprint_id: sprintId,
+          },
+        });
+        await addEdge({
+          scope: { sprintId },
+          edgeLabel: 'CONTAINS',
+          from: { label: 'Sprint', id: sprintId },
+          to: { label: 'CodeFile', id },
+        });
 
         // IMPLEMENTED_BY from Task
         if (data.taskId) {
-          await g
-            .V()
-            .has('Task', 'id', data.taskId)
-            .as('t')
-            .V()
-            .has('CodeFile', 'id', id)
-            .as('cf')
-            .addE('IMPLEMENTED_BY')
-            .from_('t')
-            .to('cf')
-            .next();
+          await addEdge({
+            scope: { sprintId },
+            edgeLabel: 'IMPLEMENTED_BY',
+            from: { label: 'Task', id: data.taskId },
+            to: { label: 'CodeFile', id },
+          });
         }
         // IMPLEMENTED_BY shortcut from UserStory
         if (data.userStoryId) {
-          await g
-            .V()
-            .has('UserStory', 'id', data.userStoryId)
-            .as('us')
-            .V()
-            .has('CodeFile', 'id', id)
-            .as('cf')
-            .addE('IMPLEMENTED_BY')
-            .from_('us')
-            .to('cf')
-            .next();
+          await addEdge({
+            scope: { sprintId },
+            edgeLabel: 'IMPLEMENTED_BY',
+            from: { label: 'UserStory', id: data.userStoryId },
+            to: { label: 'CodeFile', id },
+          });
         }
 
         return res(201, {
@@ -116,36 +96,20 @@ exports.handler = async (event) => {
       case 'PUT': {
         // Update individual properties on existing CodeFile
         const data = JSON.parse(body);
-        if (data.filePath)
-          await g
-            .V()
-            .has('CodeFile', 'id', codeFileId)
-            .property(cardinality.single, 'file_path', data.filePath)
-            .next();
-        if (data.repository !== undefined)
-          await g
-            .V()
-            .has('CodeFile', 'id', codeFileId)
-            .property(cardinality.single, 'repository', data.repository)
-            .next();
-        if (data.commitRef !== undefined)
-          await g
-            .V()
-            .has('CodeFile', 'id', codeFileId)
-            .property(cardinality.single, 'commit_ref', data.commitRef)
-            .next();
-        if (data.summary !== undefined)
-          await g
-            .V()
-            .has('CodeFile', 'id', codeFileId)
-            .property(cardinality.single, 'summary', data.summary)
-            .next();
-        const updated = await g.V().has('CodeFile', 'id', codeFileId).valueMap().next();
-        return res(200, mapCodeFile(updated.value));
+        const props = {};
+        if (data.filePath) props.file_path = data.filePath;
+        if (data.repository !== undefined) props.repository = data.repository;
+        if (data.commitRef !== undefined) props.commit_ref = data.commitRef;
+        if (data.summary !== undefined) props.summary = data.summary;
+        if (Object.keys(props).length > 0) {
+          await updateNode({ label: 'CodeFile', id: codeFileId, properties: props });
+        }
+        const updated = await getNode({ label: 'CodeFile', id: codeFileId });
+        return res(200, mapCodeFile(updated));
       }
 
       case 'DELETE': {
-        await g.V().has('CodeFile', 'id', codeFileId).drop().next();
+        await deleteNode({ label: 'CodeFile', id: codeFileId });
         return res(204, {});
       }
 
@@ -155,10 +119,5 @@ exports.handler = async (event) => {
   } catch (err) {
     console.error('Error:', err);
     return res(500, { error: 'Internal server error' });
-  } finally {
-    if (conn)
-      try {
-        await conn.close();
-      } catch {}
   }
 };

@@ -1,112 +1,50 @@
-import gremlin from 'gremlin';
-import { PartitionStrategy } from 'gremlin/lib/process/traversal-strategy.js';
-import { fromNodeProviderChain } from '@aws-sdk/credential-providers';
-import { getUrlAndHeaders } from 'gremlin-aws-sigv4/lib/utils.js';
 import { buildResponse } from '../shared/response.js';
+import { getSprintGraph } from '../shared/graph-ddb.js';
 
-const DriverRemoteConnection = gremlin.driver.DriverRemoteConnection;
-const traversal = gremlin.process.AnonymousTraversalSource.traversal;
-const __ = gremlin.process.statics;
-const { t: T, P } = gremlin.process;
+// Multi-tenant partitioning (the Gremlin PartitionStrategy / GREMLIN_PARTITION)
+// is deferred — the DynamoDB graph store does not replicate it. See the graph
+// migration open-decisions doc (D7).
 
-const getConnection = async () => {
-  const host = process.env.NEPTUNE_ENDPOINT;
-  const port = process.env.GREMLIN_PORT ?? '8182';
-  const protocol = process.env.GREMLIN_PROTOCOL ?? 'wss';
+// Structural edges anchor nodes to the sprint; they are filtered out of the
+// rendered graph (only semantic edges between artifacts are shown).
+const STRUCTURAL_EDGES = new Set(['CONTAINS', 'HAS_REVIEW', 'HAS_PR', 'HAS_AGENT_RUN']);
 
-  const credentials = await fromNodeProviderChain()();
-  credentials.region = process.env.AWS_REGION ?? 'us-east-1';
-  const { url, headers } = getUrlAndHeaders(host, port, credentials, '/gremlin', protocol);
-  return new DriverRemoteConnection(url, { headers });
-};
+// Derive the display label the way the old Gremlin coalesce() did:
+// title, else file_path, else agent_type, else status, else '(unnamed)'.
+const displayLabel = (n) => n.title || n.file_path || n.agent_type || n.status || '(unnamed)';
 
 export const handler = async (event) => {
   const res = buildResponse(event, { methods: 'GET,OPTIONS' });
   if (event.httpMethod === 'OPTIONS') return res(200, {});
 
-  let conn;
   try {
-    conn = await getConnection();
-    let g = traversal().withRemote(conn);
-    if (process.env.GREMLIN_PARTITION) {
-      g = g.withStrategies(
-        new PartitionStrategy({
-          partitionKey: '_partition',
-          writePartition: process.env.GREMLIN_PARTITION,
-          readPartitions: [process.env.GREMLIN_PARTITION],
-        }),
-      );
-    }
     const { sprintId } = event.pathParameters || {};
 
-    // Get all vertices contained in this sprint (CONTAINS + HAS_REVIEW + HAS_PR + HAS_AGENT_RUN)
-    const vertices = await g
-      .V()
-      .has('Sprint', 'id', sprintId)
-      .union(__.out('CONTAINS'), __.out('HAS_REVIEW'), __.out('HAS_PR'), __.out('HAS_AGENT_RUN'))
-      .project('id', 'type', 'label', 'props')
-      .by('id')
-      .by(T.label)
-      .by(
-        __.coalesce(
-          __.values('title'),
-          __.values('file_path'),
-          __.values('agent_type'),
-          __.values('status'),
-          __.constant('(unnamed)'),
-        ),
-      )
-      .by(__.valueMap())
-      .toList();
+    // The sprint partition holds every node CONTAINS/HAS_REVIEW/HAS_PR/
+    // HAS_AGENT_RUN-anchored to the sprint, plus the canonical (EOUT) edges
+    // between them. getSprintGraph also prepends the Sprint node itself.
+    const { nodes: rawNodes, edges: rawEdges } = await getSprintGraph({ sprintId });
 
-    const nodeIds = new Set(vertices.map((v) => v.get('id')));
+    // Drop the Sprint node — the old union() walked OUT of the sprint and never
+    // included the Sprint vertex itself in the node set.
+    const contained = rawNodes.filter((n) => !(n.label === 'Sprint' && n.id === sprintId));
+    const nodeIds = new Set(contained.map((n) => n.id));
 
-    // Get all edges between these vertices
-    const edges = await g
-      .V()
-      .has('Sprint', 'id', sprintId)
-      .union(__.out('CONTAINS'), __.out('HAS_REVIEW'), __.out('HAS_PR'), __.out('HAS_AGENT_RUN'))
-      .bothE()
-      .where(__.otherV().has('id', P.within(...nodeIds)))
-      .project('source', 'target', 'label')
-      .by(__.outV().values('id'))
-      .by(__.inV().values('id'))
-      .by(T.label)
-      .dedup()
-      .toList();
-
-    const nodes = vertices.map((v) => {
-      const props = v.get('props');
-      const data = {};
-      if (props)
-        props.forEach((val, key) => {
-          data[key] = Array.isArray(val) ? val[0] : val;
-        });
-      return { id: v.get('id'), type: v.get('type'), label: v.get('label'), ...data };
+    const nodes = contained.map((n) => {
+      // eslint-disable-next-line no-unused-vars
+      const { id, label, ...data } = n;
+      return { id: n.id, type: n.label, label: displayLabel(n), ...data };
     });
 
-    const edgeList = edges
+    const edges = rawEdges
       .filter(
-        (e) =>
-          e.get('label') !== 'CONTAINS' &&
-          e.get('label') !== 'HAS_REVIEW' &&
-          e.get('label') !== 'HAS_PR' &&
-          e.get('label') !== 'HAS_AGENT_RUN',
+        (e) => !STRUCTURAL_EDGES.has(e.label) && nodeIds.has(e.source) && nodeIds.has(e.target),
       )
-      .map((e) => ({
-        source: e.get('source'),
-        target: e.get('target'),
-        label: e.get('label'),
-      }));
+      .map((e) => ({ source: e.source, target: e.target, label: e.label }));
 
-    return res(200, { nodes, edges: edgeList });
+    return res(200, { nodes, edges });
   } catch (err) {
     console.error('Error:', err);
     return res(500, { error: 'Internal server error' });
-  } finally {
-    if (conn)
-      try {
-        await conn.close();
-      } catch {}
   }
 };

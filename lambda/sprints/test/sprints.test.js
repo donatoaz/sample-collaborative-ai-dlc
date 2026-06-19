@@ -1,39 +1,32 @@
 import { beforeAll, beforeEach, afterAll, afterEach, describe, it, expect, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
-import gremlin from 'gremlin';
-import { PartitionStrategy } from 'gremlin/lib/process/traversal-strategy.js';
 
 const NOW = new Date('2026-05-28T00:00:00.000Z');
-const PARTITION = `t-${randomUUID()}`;
 
-let handler;
-let conn;
-let g;
+// The handler delegates all graph access to ../shared/graph-ddb.js, mocked here
+// with the in-memory adjacency-list fake (see test/graph-ddb-fake.js) — no
+// Gremlin testcontainer needed. vi.hoisted shares the fake instance with the
+// hoisted vi.mock factory.
+const graph = vi.hoisted(() => ({ instance: null }));
 
-beforeAll(async () => {
-  vi.stubEnv('GREMLIN_PARTITION', PARTITION);
-  vi.stubEnv('AWS_PROFILE', undefined);
-  ({ handler } = await import('../index.js'));
-
-  const url = `ws://${process.env.NEPTUNE_ENDPOINT}:${process.env.GREMLIN_PORT}/gremlin`;
-  conn = new gremlin.driver.DriverRemoteConnection(url);
-  g = gremlin.process.AnonymousTraversalSource.traversal()
-    .withRemote(conn)
-    .withStrategies(
-      new PartitionStrategy({
-        partitionKey: '_partition',
-        writePartition: PARTITION,
-        readPartitions: [PARTITION],
-      }),
-    );
+vi.mock('../../shared/graph-ddb.js', async () => {
+  const { createGraphFake } = await import('../../../test/graph-ddb-fake.js');
+  graph.instance = createGraphFake();
+  return graph.instance.module;
 });
 
-afterAll(async () => {
+let handler;
+
+beforeAll(async () => {
+  ({ handler } = await import('../index.js'));
+});
+
+afterAll(() => {
   vi.unstubAllEnvs();
-  await conn?.close();
 });
 
 beforeEach(() => {
+  graph.instance.reset();
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(NOW);
 });
@@ -42,43 +35,40 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-const seedProject = async ({ gitRepo = 'acme/widgets' } = {}) => {
+const seedProject = ({ gitRepo = 'acme/widgets' } = {}) => {
   const id = randomUUID();
-  await g
-    .addV('Project')
-    .property('id', id)
-    .property('name', `P-${id.slice(0, 8)}`)
-    .property('git_provider', 'github')
-    .property('git_repo', gitRepo)
-    .property('agent_cli', 'kiro')
-    .property('issue_integration_enabled', 'true')
-    .property('created_at', NOW.toISOString())
-    .next();
+  graph.instance.seedNode(`PROJECT#${id}`, 'Project', id, {
+    name: `P-${id.slice(0, 8)}`,
+    git_provider: 'github',
+    git_repo: gitRepo,
+    agent_cli: 'kiro',
+    issue_integration_enabled: 'true',
+    created_at: NOW.toISOString(),
+  });
   return id;
 };
 
-// Seeds a Sprint vertex on the legacy shape (issue_number/issue_url only,
-// no tracker_*) — simulates pre-#194 data that hasn't been migrated yet.
-const seedLegacySprint = async (projectId, { issueNumber = '99', issueUrl = '' } = {}) => {
+// Seeds a Sprint node on the legacy shape (issue_number/issue_url only, no
+// tracker_*) — simulates pre-#194 data that hasn't been migrated yet. Sprint is
+// project-scoped, with a HAS_SPRINT edge from the project.
+const seedLegacySprint = (projectId, { issueNumber = '99', issueUrl = '' } = {}) => {
   const id = randomUUID();
-  await g
-    .V()
-    .has('Project', 'id', projectId)
-    .as('p')
-    .addV('Sprint')
-    .property('id', id)
-    .property('name', `legacy-${id.slice(0, 8)}`)
-    .property('description', '')
-    .property('phase', 'INCEPTION')
-    .property('sprint_id', id)
-    .property('created_at', NOW.toISOString())
-    .property('issue_number', issueNumber)
-    .property('issue_url', issueUrl)
-    .as('s')
-    .addE('HAS_SPRINT')
-    .from_('p')
-    .to('s')
-    .next();
+  const pScope = `PROJECT#${projectId}`;
+  graph.instance.seedNode(pScope, 'Sprint', id, {
+    name: `legacy-${id.slice(0, 8)}`,
+    description: '',
+    phase: 'INCEPTION',
+    sprint_id: id,
+    created_at: NOW.toISOString(),
+    issue_number: issueNumber,
+    issue_url: issueUrl,
+  });
+  graph.instance.seedEdge(
+    pScope,
+    'HAS_SPRINT',
+    { label: 'Project', id: projectId },
+    { label: 'Sprint', id },
+  );
   return id;
 };
 
@@ -103,7 +93,7 @@ const getSprint = async (sprintId) => {
 
 describe('POST /sprints', () => {
   it('derives a github-issues tracker from issueNumber/issueUrl (legacy frontend path)', async () => {
-    const projectId = await seedProject({ gitRepo: 'octo/repo' });
+    const projectId = seedProject({ gitRepo: 'octo/repo' });
     const created = await createSprint(projectId, {
       name: 'S',
       issueNumber: 7,
@@ -123,7 +113,7 @@ describe('POST /sprints', () => {
   });
 
   it('passes through an explicit Jira-shaped tracker payload', async () => {
-    const projectId = await seedProject({ gitRepo: 'octo/repo' });
+    const projectId = seedProject({ gitRepo: 'octo/repo' });
     const created = await createSprint(projectId, {
       name: 'Jira sprint',
       tracker: {
@@ -147,7 +137,7 @@ describe('POST /sprints', () => {
   });
 
   it('returns tracker=null when no issue or tracker is supplied', async () => {
-    const projectId = await seedProject();
+    const projectId = seedProject();
     const created = await createSprint(projectId, { name: 'plain' });
     expect(created.tracker).toBeNull();
     expect(created.issueNumber).toBeNull();
@@ -156,8 +146,8 @@ describe('POST /sprints', () => {
 
 describe('GET /sprints/:id (backward compatibility)', () => {
   it('still surfaces issueNumber/issueUrl for unmigrated legacy sprints', async () => {
-    const projectId = await seedProject({ gitRepo: 'foo/bar' });
-    const sprintId = await seedLegacySprint(projectId, {
+    const projectId = seedProject({ gitRepo: 'foo/bar' });
+    const sprintId = seedLegacySprint(projectId, {
       issueNumber: '42',
       issueUrl: 'https://github.com/foo/bar/issues/42',
     });
@@ -171,7 +161,7 @@ describe('GET /sprints/:id (backward compatibility)', () => {
   });
 
   it('round-trips a fresh github-issues sprint and exposes both shapes', async () => {
-    const projectId = await seedProject({ gitRepo: 'octo/repo' });
+    const projectId = seedProject({ gitRepo: 'octo/repo' });
     const created = await createSprint(projectId, {
       name: 'S',
       issueNumber: 7,

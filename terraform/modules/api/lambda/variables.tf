@@ -126,6 +126,18 @@ variable "agent_questions_table_arn" {
   default     = ""
 }
 
+variable "graph_table_name" {
+  description = "DynamoDB table name for the adjacency-list graph store (Phase 1 of the Neptune to DynamoDB migration)"
+  type        = string
+  default     = ""
+}
+
+variable "graph_table_arn" {
+  description = "DynamoDB table ARN for the graph store (scoped IAM permission for the graph-using REST Lambdas)"
+  type        = string
+  default     = ""
+}
+
 variable "cognito_user_pool_id" {
   description = "Cognito User Pool ID for listing users"
   type        = string

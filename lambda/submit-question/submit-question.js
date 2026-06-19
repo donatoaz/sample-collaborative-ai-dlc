@@ -4,34 +4,9 @@ const {
   ApiGatewayManagementApiClient,
   PostToConnectionCommand,
 } = require('@aws-sdk/client-apigatewaymanagementapi');
-const gremlin = require('gremlin');
-const { fromNodeProviderChain } = require('@aws-sdk/credential-providers');
-const { getUrlAndHeaders } = require('gremlin-aws-sigv4/lib/utils');
+const { addNode, updateNode, addEdge } = require('./shared/graph-ddb');
 
 const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({}));
-
-const traversal = gremlin.process.AnonymousTraversalSource.traversal;
-const DriverRemoteConnection = gremlin.driver.DriverRemoteConnection;
-
-const getConnection = async () => {
-  const host = process.env.NEPTUNE_ENDPOINT;
-  const port = '8182';
-  const region = process.env.AWS_REGION || 'us-east-1';
-  const credentials = await fromNodeProviderChain()();
-  credentials.region = region;
-  const connInfo = getUrlAndHeaders(host, port, credentials, '/gremlin', 'wss');
-  return new DriverRemoteConnection(connInfo.url, { headers: connInfo.headers });
-};
-
-async function withNeptune(fn) {
-  const conn = await getConnection();
-  try {
-    const g = traversal().withRemote(conn);
-    return await fn(g);
-  } finally {
-    await conn.close();
-  }
-}
 
 exports.handler = async (event) => {
   const { questionId, agentTaskId, taskToken, questions, projectId, sprintId } = JSON.parse(
@@ -54,42 +29,41 @@ exports.handler = async (event) => {
     }),
   );
 
-  // Update Sprint status + create timeline event in Neptune (single connection)
+  // Update Sprint status + create timeline event in the graph store.
   if (sprintId) {
     try {
-      await withNeptune(async (g) => {
-        const { cardinality } = gremlin.process;
-        // Mark sprint as waiting for user input
-        await g
-          .V()
-          .has('Sprint', 'id', sprintId)
-          .property(cardinality.single, 'current_agent_status', 'waiting')
-          .next();
-        // Create timeline event (once, server-side — avoids per-client duplicates)
-        const teId = `te-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-        const timestamp = new Date().toISOString();
-        await g
-          .V()
-          .has('Sprint', 'id', sprintId)
-          .as('s')
-          .addV('TimelineEvent')
-          .property('id', teId)
-          .property('type', 'question_asked')
-          .property('title', 'Agent asked a question')
-          .property('detail', '')
-          .property('user_id', '')
-          .property('user_name', '')
-          .property('timestamp', timestamp)
-          .property('sprint_id', sprintId)
-          .property('question_id', questionId)
-          .as('e')
-          .addE('HAS_TIMELINE_EVENT')
-          .from_('s')
-          .to('e')
-          .next();
+      // Mark sprint as waiting for user input
+      await updateNode({
+        label: 'Sprint',
+        id: sprintId,
+        properties: { current_agent_status: 'waiting' },
+      });
+      // Create timeline event (once, server-side — avoids per-client duplicates)
+      const teId = `te-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const timestamp = new Date().toISOString();
+      await addNode({
+        scope: { sprintId },
+        label: 'TimelineEvent',
+        id: teId,
+        properties: {
+          type: 'question_asked',
+          title: 'Agent asked a question',
+          detail: '',
+          user_id: '',
+          user_name: '',
+          timestamp,
+          sprint_id: sprintId,
+          question_id: questionId,
+        },
+      });
+      await addEdge({
+        scope: { sprintId },
+        edgeLabel: 'HAS_TIMELINE_EVENT',
+        from: { label: 'Sprint', id: sprintId },
+        to: { label: 'TimelineEvent', id: teId },
       });
     } catch (e) {
-      console.error('Failed to update Neptune:', e.message);
+      console.error('Failed to update graph store:', e.message);
     }
   }
 

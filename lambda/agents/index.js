@@ -16,22 +16,29 @@ const {
   ScanCommand,
 } = require('@aws-sdk/lib-dynamodb');
 const { SSMClient, GetParametersCommand, PutParameterCommand } = require('@aws-sdk/client-ssm');
-const gremlin = require('gremlin');
-const { fromNodeProviderChain } = require('@aws-sdk/credential-providers');
-const { getUrlAndHeaders } = require('gremlin-aws-sigv4/lib/utils');
+const {
+  getNode,
+  listNodes,
+  findNodes,
+  getNeighbors,
+  updateNode,
+  addNode,
+  addEdge,
+  hasMember,
+} = require('./shared/graph-ddb');
 const { buildResponse } = require('./shared/response');
 const { resolveGitToken } = require('./shared/git-token');
 const { validateMcpServersJson } = require('./shared/mcp-validator');
 const { normalizeCliModels, parseCliModels } = require('./shared/cli-models');
 
+// Multi-tenant partitioning (the Gremlin PartitionStrategy) is deferred — the
+// DynamoDB graph store does not replicate it. This file never used a partition
+// strategy, so tenancy is simply deferred here. See the graph migration
+// open-decisions doc (D7).
+
 const ecs = new ECSClient({});
 const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({}));
 const ssm = new SSMClient({ region: process.env.AWS_REGION || 'us-east-1' });
-
-const traversal = gremlin.process.AnonymousTraversalSource.traversal;
-const DriverRemoteConnection = gremlin.driver.DriverRemoteConnection;
-const { cardinality } = gremlin.process;
-const __ = gremlin.process.statics;
 
 const POOL_TABLE = process.env.POOL_TABLE || '';
 const POOL_SIZE = parseInt(process.env.POOL_SIZE || '5', 10);
@@ -59,26 +66,6 @@ const RUNTIME_MODEL_OVERRIDE = {
 // ---------------------------------------------------------------------------
 
 const { isSafeRepo, isSafeRef } = require('./shared/repo-validation');
-
-const getConnection = async () => {
-  const host = process.env.NEPTUNE_ENDPOINT;
-  const port = '8182';
-  const region = process.env.AWS_REGION || 'us-east-1';
-  const credentials = await fromNodeProviderChain()();
-  credentials.region = region;
-  const connInfo = getUrlAndHeaders(host, port, credentials, '/gremlin', 'wss');
-  return new DriverRemoteConnection(connInfo.url, { headers: connInfo.headers });
-};
-
-async function withNeptune(fn) {
-  const conn = await getConnection();
-  try {
-    const g = traversal().withRemote(conn);
-    return await fn(g);
-  } finally {
-    await conn.close();
-  }
-}
 
 // --- Task Pool Logic ---
 
@@ -300,24 +287,26 @@ async function cleanupStaleWorkers() {
         // When cleaning up a stale busy worker with a sprint job, mark Sprint and AgentRun as failed
         if (status === 'busy' && w.job?.sprintId) {
           try {
-            await withNeptune(async (g) => {
-              const completedAt = new Date().toISOString();
-              await g
-                .V()
-                .has('Sprint', 'id', w.job.sprintId)
-                .property(cardinality.single, 'current_agent_status', 'failed')
-                .property(cardinality.single, 'agent_completed_at', completedAt)
-                .next();
-              if (w.job.executionId) {
-                await g
-                  .V()
-                  .hasLabel('AgentRun')
-                  .has('execution_id', w.job.executionId)
-                  .property(cardinality.single, 'status', 'failed')
-                  .property(cardinality.single, 'completed_at', completedAt)
-                  .next();
-              }
+            const completedAt = new Date().toISOString();
+            await updateNode({
+              label: 'Sprint',
+              id: w.job.sprintId,
+              properties: { current_agent_status: 'failed', agent_completed_at: completedAt },
             });
+            if (w.job.executionId) {
+              const runs = await findNodes({
+                label: 'AgentRun',
+                property: 'execution_id',
+                value: w.job.executionId,
+              });
+              for (const r of runs) {
+                await updateNode({
+                  label: 'AgentRun',
+                  id: r.id,
+                  properties: { status: 'failed', completed_at: completedAt },
+                });
+              }
+            }
           } catch (e) {
             console.error('Failed to update Neptune for stale worker:', e.message);
           }
@@ -698,49 +687,53 @@ exports.handler = async (event) => {
       let projectCliModels = {};
       let gitRepos = [];
       let isMember = false;
-      await withNeptune(async (g) => {
-        const result = await g.V().has('Project', 'id', projectId).valueMap().next();
-        if (result.value?.get) {
-          gitRepo = result.value.get('git_repo')?.[0] || '';
-          projectAgentCli = result.value.get('agent_cli')?.[0] || 'kiro';
-          projectCliModels = parseCliModels(result.value.get('cli_models')?.[0] || '{}');
+      {
+        const project = await getNode({ label: 'Project', id: projectId });
+        if (project) {
+          gitRepo = project.git_repo || '';
+          projectAgentCli = project.agent_cli || 'kiro';
+          projectCliModels = parseCliModels(project.cli_models || '{}');
         }
-        // Fetch all Repository vertices linked to the project (multi-repo support)
-        const repoVertices = await g
-          .V()
-          .has('Project', 'id', projectId)
-          .out('HAS_REPO')
-          .hasLabel('Repository')
-          .valueMap()
-          .toList();
+        // Fetch all Repository nodes linked to the project (multi-repo support).
+        //
+        // MIGRATION BLOCKER: Repository nodes and the HAS_REPO edge are written
+        // by the projects lambda, which has NOT been migrated to the DynamoDB
+        // graph store yet (it still uses Gremlin/Neptune). Neither `Repository`
+        // nor `HAS_REPO` appear in the graph-ddb schema's node/edge label lists
+        // (see docs/concepts/graph-store-migration.md). The getNeighbors call
+        // below is the correct query and WILL return repos once projects is
+        // migrated, but until then no Repository nodes exist in DynamoDB, so
+        // `gitRepos` will be empty and the code falls back to `project.git_repo`
+        // (the primary repo) below — preserving the original behavior.
+        const { nodes: repoNodes } = await getNeighbors({
+          label: 'Project',
+          id: projectId,
+          direction: 'out',
+          edgeLabel: 'HAS_REPO',
+        });
+        const repoVertices = repoNodes.filter((n) => n.label === 'Repository');
         if (repoVertices.length > 0) {
           gitRepos = repoVertices.map((r) => ({
-            url: (r.get('url') || [''])[0],
-            role: (r.get('role') || ['unknown'])[0],
-            detectedStack: (r.get('detected_stack') || [''])[0],
+            url: r.url || '',
+            role: r.role || 'unknown',
+            detectedStack: r.detected_stack || '',
           }));
           // Ensure gitRepo (primary) is derived from repos list for backward compat
           const primary = gitRepos.find((r) => r.role === 'primary') || gitRepos[0];
           if (primary && !gitRepo) gitRepo = primary.url;
         }
         if (input.sprintId) {
-          const sr = await g.V().has('Sprint', 'id', input.sprintId).valueMap().next();
-          if (sr.value?.get) {
-            sprintPhase = sr.value.get('phase')?.[0] || 'INCEPTION';
-            description = description || sr.value.get('description')?.[0] || '';
+          const sprint = await getNode({ label: 'Sprint', id: input.sprintId });
+          if (sprint) {
+            sprintPhase = sprint.phase || 'INCEPTION';
+            description = description || sprint.description || '';
           }
         }
         // Verify the requesting user is a member of this project
         if (userId) {
-          isMember = await g
-            .V()
-            .has('Project', 'id', projectId)
-            .outE('HAS_MEMBER')
-            .inV()
-            .has('User', 'id', userId)
-            .hasNext();
+          isMember = await hasMember({ projectId, userId });
         }
-      });
+      }
 
       // Allow system/orchestrator re-triggers to bypass membership check
       if (!isMember && userId !== 'system' && userId !== 'orchestrator') {
@@ -933,117 +926,116 @@ exports.handler = async (event) => {
       ensurePoolSize().catch(() => {});
 
       try {
-        await withNeptune(async (g) => {
-          // Store execution info on Task node for sub-agents
-          if (input.taskId) {
-            await g
-              .V()
-              .has('Task', 'id', input.taskId)
-              .property(cardinality.single, 'task_execution_id', executionId)
-              .property(cardinality.single, 'task_execution_arn', taskArn)
-              .property(cardinality.single, 'task_execution_status', 'RUNNING')
-              .property(cardinality.single, 'task_dispatched_at', new Date().toISOString())
-              .property(cardinality.single, 'status', 'in_progress')
-              .next();
+        // Store execution info on Task node for sub-agents
+        if (input.taskId) {
+          await updateNode({
+            label: 'Task',
+            id: input.taskId,
+            properties: {
+              task_execution_id: executionId,
+              task_execution_arn: taskArn,
+              task_execution_status: 'RUNNING',
+              task_dispatched_at: new Date().toISOString(),
+              status: 'in_progress',
+            },
+          });
+        }
+
+        // Store execution info on Sprint node (NEW: replaces Project storage)
+        if (input.sprintId) {
+          const sprintProps = {
+            current_execution_arn: taskArn,
+            current_execution_id: executionId,
+            current_agent_type: job.agentType,
+            current_agent_status: 'running',
+            agent_started_at: new Date().toISOString(),
+          };
+
+          // Update sprint phase only for inception (other phases require manual approval)
+          const agentType = (job.agentType || '').toLowerCase();
+          if (agentType === 'inception') {
+            sprintProps.phase = 'INCEPTION';
           }
+          // Note: CONSTRUCTION and REVIEW phases are set via manual approval in the UI
 
-          // Store execution info on Sprint node (NEW: replaces Project storage)
-          if (input.sprintId) {
-            const updateQuery = g
-              .V()
-              .has('Sprint', 'id', input.sprintId)
-              .property(cardinality.single, 'current_execution_arn', taskArn)
-              .property(cardinality.single, 'current_execution_id', executionId)
-              .property(cardinality.single, 'current_agent_type', job.agentType)
-              .property(cardinality.single, 'current_agent_status', 'running')
-              .property(cardinality.single, 'agent_started_at', new Date().toISOString());
+          await updateNode({ label: 'Sprint', id: input.sprintId, properties: sprintProps });
 
-            // Update sprint phase only for inception (other phases require manual approval)
-            const agentType = (job.agentType || '').toLowerCase();
-            if (agentType === 'inception') {
-              updateQuery.property(cardinality.single, 'phase', 'INCEPTION');
-            }
-            // Note: CONSTRUCTION and REVIEW phases are set via manual approval in the UI
-
-            await updateQuery.next();
-
-            // When a construction-orchestrator re-run starts (run_number > 1), mark any
-            // existing Review nodes for this sprint as stale so the review phase creates fresh ones.
-            const isConstructionOrchestrator =
-              (job.agentType || '').toLowerCase() === 'construction-orchestrator';
-            if (isConstructionOrchestrator) {
-              try {
-                await g
-                  .V()
-                  .has('Sprint', 'id', input.sprintId)
-                  .out('HAS_REVIEW')
-                  .hasLabel('Review')
-                  .not(__.has('stale', 'true'))
-                  .property(cardinality.single, 'stale', 'true')
-                  .property(cardinality.single, 'stale_at', new Date().toISOString())
-                  .toList();
-              } catch (staleErr) {
-                // Non-fatal: construction proceeds even if stale-marking fails, but
-                // log distinctly so a silent regression (e.g. a missing `__` import)
-                // surfaces in CloudWatch instead of leaving reviews permanently un-stale.
-                console.error(
-                  `[stale-review] Failed to mark Review nodes stale for sprint ${input.sprintId}:`,
-                  staleErr,
-                );
+          // When a construction-orchestrator re-run starts (run_number > 1), mark any
+          // existing Review nodes for this sprint as stale so the review phase creates fresh ones.
+          const isConstructionOrchestrator =
+            (job.agentType || '').toLowerCase() === 'construction-orchestrator';
+          if (isConstructionOrchestrator) {
+            try {
+              const reviews = await listNodes({ sprintId: input.sprintId, label: 'Review' });
+              for (const r of reviews.filter((x) => x.stale !== 'true')) {
+                await updateNode({
+                  label: 'Review',
+                  id: r.id,
+                  properties: { stale: 'true', stale_at: new Date().toISOString() },
+                });
               }
+            } catch (staleErr) {
+              // Non-fatal: construction proceeds even if stale-marking fails, but
+              // log distinctly so a silent regression surfaces in CloudWatch
+              // instead of leaving reviews permanently un-stale.
+              console.error(
+                `[stale-review] Failed to mark Review nodes stale for sprint ${input.sprintId}:`,
+                staleErr,
+              );
             }
-
-            // Compute run_number for this phase and create an AgentRun node.
-            // Only track top-level phase agents (not sub-agents like construction task workers).
-            const isTopLevelAgent = !input.taskId;
-            if (isTopLevelAgent) {
-              const normalizedPhase = (job.agentType || 'inception')
-                .toLowerCase()
-                .replace('construction-orchestrator', 'construction')
-                .replace(/^review.*/, 'review');
-              const phaseLabel = normalizedPhase.toUpperCase();
-
-              // Count existing AgentRun nodes for this sprint+phase to determine run_number
-              const existingRuns = await g
-                .V()
-                .has('Sprint', 'id', input.sprintId)
-                .out('HAS_AGENT_RUN')
-                .has('AgentRun', 'phase', phaseLabel)
-                .count()
-                .next();
-              const runNumber = (existingRuns.value || 0) + 1;
-              job.runNumber = runNumber;
-
-              const runId = `run-${input.sprintId}-${phaseLabel.toLowerCase()}-${runNumber}`;
-              await g
-                .addV('AgentRun')
-                .property('id', runId)
-                .property('phase', phaseLabel)
-                .property('agent_type', job.agentType)
-                .property('run_number', runNumber)
-                .property('execution_id', executionId)
-                .property('status', 'running')
-                .property('started_at', new Date().toISOString())
-                .property('sprint_id', input.sprintId)
-                .property('change_request', input.changeRequest || '')
-                .as('run')
-                .V()
-                .has('Sprint', 'id', input.sprintId)
-                .addE('HAS_AGENT_RUN')
-                .to('run')
-                .next();
-            }
-          } else {
-            // Fallback: Store on Project node for backward compatibility
-            await g
-              .V()
-              .has('Project', 'id', projectId)
-              .property(cardinality.single, 'current_execution_arn', taskArn)
-              .property(cardinality.single, 'current_execution_id', executionId)
-              .property(cardinality.single, 'current_execution_status', 'RUNNING')
-              .next();
           }
-        });
+
+          // Compute run_number for this phase and create an AgentRun node.
+          // Only track top-level phase agents (not sub-agents like construction task workers).
+          const isTopLevelAgent = !input.taskId;
+          if (isTopLevelAgent) {
+            const normalizedPhase = (job.agentType || 'inception')
+              .toLowerCase()
+              .replace('construction-orchestrator', 'construction')
+              .replace(/^review.*/, 'review');
+            const phaseLabel = normalizedPhase.toUpperCase();
+
+            // Count existing AgentRun nodes for this sprint+phase to determine run_number
+            const runs = await listNodes({ sprintId: input.sprintId, label: 'AgentRun' });
+            const existing = runs.filter((r) => r.phase === phaseLabel).length;
+            const runNumber = existing + 1;
+            job.runNumber = runNumber;
+
+            const runId = `run-${input.sprintId}-${phaseLabel.toLowerCase()}-${runNumber}`;
+            await addNode({
+              scope: { sprintId: input.sprintId },
+              label: 'AgentRun',
+              id: runId,
+              properties: {
+                phase: phaseLabel,
+                agent_type: job.agentType,
+                run_number: runNumber,
+                execution_id: executionId,
+                status: 'running',
+                started_at: new Date().toISOString(),
+                sprint_id: input.sprintId,
+                change_request: input.changeRequest || '',
+              },
+            });
+            await addEdge({
+              scope: { sprintId: input.sprintId },
+              edgeLabel: 'HAS_AGENT_RUN',
+              from: { label: 'Sprint', id: input.sprintId },
+              to: { label: 'AgentRun', id: runId },
+            });
+          }
+        } else {
+          // Fallback: Store on Project node for backward compatibility
+          await updateNode({
+            label: 'Project',
+            id: projectId,
+            properties: {
+              current_execution_arn: taskArn,
+              current_execution_id: executionId,
+              current_execution_status: 'RUNNING',
+            },
+          });
+        }
       } catch (e) {
         console.error('Neptune write failed:', e.message);
       }
@@ -1055,30 +1047,16 @@ exports.handler = async (event) => {
     if (httpMethod === 'GET' && path.endsWith('/agents/tasks') && projectId) {
       const sprintId = event.queryStringParameters?.sprintId;
       if (!sprintId) return response(400, { error: 'sprintId query parameter required' });
-      return await withNeptune(async (g) => {
-        const tasks = await g
-          .V()
-          .has('Sprint', 'id', sprintId)
-          .out('CONTAINS')
-          .hasLabel('Task')
-          .valueMap(true)
-          .toList();
-        const taskStatuses = tasks.map((t) => {
-          const props = {};
-          t.forEach((v, k) => {
-            props[k] = Array.isArray(v) ? v[0] : v;
-          });
-          return {
-            taskId: props.id,
-            title: props.title,
-            status: props.status,
-            executionId: props.task_execution_id || null,
-            executionArn: props.task_execution_arn || null,
-            executionStatus: props.task_execution_status || null,
-          };
-        });
-        return response(200, { tasks: taskStatuses });
-      });
+      const tasks = await listNodes({ sprintId, label: 'Task' });
+      const taskStatuses = tasks.map((t) => ({
+        taskId: t.id,
+        title: t.title,
+        status: t.status,
+        executionId: t.task_execution_id || null,
+        executionArn: t.task_execution_arn || null,
+        executionStatus: t.task_execution_status || null,
+      }));
+      return response(200, { tasks: taskStatuses });
     }
 
     // GET /projects/{projectId}/agents
@@ -1089,148 +1067,149 @@ exports.handler = async (event) => {
       // Proactively prune stale workers on every status poll (fire-and-forget)
       cleanupStaleWorkers().catch((e) => console.error('cleanupStaleWorkers error:', e.message));
 
-      return await withNeptune(async (g) => {
-        // Use Sprint vertex if sprintId provided, otherwise fallback to Project
-        const vertexLabel = sprintId ? 'Sprint' : 'Project';
-        const vertexId = sprintId || projectId;
-        console.log('[GET /agents] Querying vertex:', vertexLabel, 'id:', vertexId);
+      // Use Sprint node if sprintId provided, otherwise fallback to Project
+      const vertexLabel = sprintId ? 'Sprint' : 'Project';
+      const vertexId = sprintId || projectId;
+      console.log('[GET /agents] Querying vertex:', vertexLabel, 'id:', vertexId);
 
-        const result = await g.V().has(vertexLabel, 'id', vertexId).valueMap().next();
-        const v = result.value;
-        if (!v) return response(200, { executionArn: null, executionId: null, status: null });
+      const node = await getNode({ label: vertexLabel, id: vertexId });
+      if (!node) return response(200, { executionArn: null, executionId: null, status: null });
 
-        const arn = v?.get?.('current_execution_arn')?.[0] || null;
-        const execId = v?.get?.('current_execution_id')?.[0] || null;
-        const agentStartedAt = v?.get?.('agent_started_at')?.[0] || null;
-        // Log only execId; ARN contains account ID and is considered sensitive
-        console.log('[GET /agents] execId:', execId, 'hasArn:', !!arn);
+      const arn = node.current_execution_arn || null;
+      const execId = node.current_execution_id || null;
+      const agentStartedAt = node.agent_started_at || null;
+      // Log only execId; ARN contains account ID and is considered sensitive
+      console.log('[GET /agents] execId:', execId, 'hasArn:', !!arn);
 
-        // Helper to write terminal status to Sprint and AgentRun nodes
-        const writeTerminalStatus = async (statusStr, execIdForRun) => {
-          const completedAt = new Date().toISOString();
-          await g
-            .V()
-            .has(vertexLabel, 'id', vertexId)
-            .property(cardinality.single, 'current_agent_status', statusStr)
-            .property(cardinality.single, 'agent_completed_at', completedAt)
-            .next();
-          if (execIdForRun) {
-            await g
-              .V()
-              .hasLabel('AgentRun')
-              .has('execution_id', execIdForRun)
-              .property(cardinality.single, 'status', statusStr)
-              .property(cardinality.single, 'completed_at', completedAt)
-              .next()
-              .catch(() => {});
-          }
-        };
-
-        // Check pool first - it's the source of truth for running agents
-        // Use GSI queries instead of full table scan
-        if (POOL_TABLE) {
-          const poolWorkers = [];
-          for (const poolStatus of ['busy', 'assigned']) {
-            const qr = await ddb.send(
-              new QueryCommand({
-                TableName: POOL_TABLE,
-                IndexName: 'StatusIndex',
-                KeyConditionExpression: '#s = :s',
-                ExpressionAttributeNames: { '#s': 'status' },
-                ExpressionAttributeValues: { ':s': poolStatus },
-              }),
-            );
-            poolWorkers.push(...(qr.Items || []));
-          }
-          for (const w of poolWorkers) {
-            const matchesProject = w.job?.projectId === projectId;
-            const matchesSprint = sprintId ? w.job?.sprintId === sprintId : true;
-            if (matchesProject && matchesSprint) {
-              // Found running agent - sync Neptune
-              await g
-                .V()
-                .has(vertexLabel, 'id', vertexId)
-                .property(cardinality.single, 'current_execution_arn', w.taskArn)
-                .property(cardinality.single, 'current_execution_id', w.job.executionId)
-                .property(cardinality.single, 'current_agent_status', 'running')
-                .next();
-              return response(200, {
-                executionArn: w.taskArn,
-                executionId: w.job.executionId,
-                status: 'RUNNING',
-              });
-            }
+      // Helper to write terminal status to Sprint and AgentRun nodes
+      const writeTerminalStatus = async (statusStr, execIdForRun) => {
+        const completedAt = new Date().toISOString();
+        await updateNode({
+          label: vertexLabel,
+          id: vertexId,
+          properties: { current_agent_status: statusStr, agent_completed_at: completedAt },
+        });
+        if (execIdForRun) {
+          const runs = await findNodes({
+            label: 'AgentRun',
+            property: 'execution_id',
+            value: execIdForRun,
+          });
+          for (const r of runs) {
+            await updateNode({
+              label: 'AgentRun',
+              id: r.id,
+              properties: { status: statusStr, completed_at: completedAt },
+            }).catch(() => {});
           }
         }
+      };
 
-        // No running agent in pool - check historical status
-        if (arn) {
-          // Stale timeout: if agent_started_at > 45 min ago and no worker found, mark as failed
-          const STALE_AGENT_MS = 45 * 60 * 1000;
-          if (agentStartedAt) {
-            const elapsed = Date.now() - new Date(agentStartedAt).getTime();
-            if (elapsed > STALE_AGENT_MS) {
-              console.log(
-                `[GET /agents] Agent stale (${Math.round(elapsed / 60000)}m), marking as failed`,
-              );
-              await writeTerminalStatus('failed', execId);
-              return response(200, { executionArn: arn, executionId: execId, status: 'FAILED' });
-            }
-          }
-
-          // Check agent-outputs for final status
-          if (process.env.AGENT_OUTPUTS_TABLE && execId) {
-            const outputQuery = await ddb.send(
-              new QueryCommand({
-                TableName: process.env.AGENT_OUTPUTS_TABLE,
-                KeyConditionExpression: 'executionId = :eid',
-                ExpressionAttributeValues: { ':eid': execId },
-                Limit: 1,
-              }),
-            );
-            const outputItem = outputQuery.Items?.[0];
-            if (outputItem) {
-              const s = outputItem.status;
-              const mapped =
-                s === 'completed' ? 'SUCCEEDED' : s === 'failed' ? 'FAILED' : 'RUNNING';
-              const statusStr = mapped.toLowerCase();
-              if (mapped === 'SUCCEEDED' || mapped === 'FAILED') {
-                await writeTerminalStatus(statusStr, execId);
-              } else {
-                await g
-                  .V()
-                  .has(vertexLabel, 'id', vertexId)
-                  .property(cardinality.single, 'current_agent_status', statusStr)
-                  .next();
-              }
-              return response(200, { executionArn: arn, executionId: execId, status: mapped });
-            }
-          }
-          try {
-            const taskStatus = await getTaskStatus(arn);
-            const statusStr = taskStatus.status.toLowerCase();
-            if (taskStatus.status === 'SUCCEEDED' || taskStatus.status === 'FAILED') {
-              await writeTerminalStatus(statusStr, execId);
-            } else {
-              await g
-                .V()
-                .has(vertexLabel, 'id', vertexId)
-                .property(cardinality.single, 'current_agent_status', statusStr)
-                .next();
-            }
-            return response(200, {
-              executionArn: arn,
-              executionId: execId,
-              status: taskStatus.status,
+      // Check pool first - it's the source of truth for running agents
+      // Use GSI queries instead of full table scan
+      if (POOL_TABLE) {
+        const poolWorkers = [];
+        for (const poolStatus of ['busy', 'assigned']) {
+          const qr = await ddb.send(
+            new QueryCommand({
+              TableName: POOL_TABLE,
+              IndexName: 'StatusIndex',
+              KeyConditionExpression: '#s = :s',
+              ExpressionAttributeNames: { '#s': 'status' },
+              ExpressionAttributeValues: { ':s': poolStatus },
+            }),
+          );
+          poolWorkers.push(...(qr.Items || []));
+        }
+        for (const w of poolWorkers) {
+          const matchesProject = w.job?.projectId === projectId;
+          const matchesSprint = sprintId ? w.job?.sprintId === sprintId : true;
+          if (matchesProject && matchesSprint) {
+            // Found running agent - sync graph store
+            await updateNode({
+              label: vertexLabel,
+              id: vertexId,
+              properties: {
+                current_execution_arn: w.taskArn,
+                current_execution_id: w.job.executionId,
+                current_agent_status: 'running',
+              },
             });
-          } catch {
+            return response(200, {
+              executionArn: w.taskArn,
+              executionId: w.job.executionId,
+              status: 'RUNNING',
+            });
+          }
+        }
+      }
+
+      // No running agent in pool - check historical status
+      if (arn) {
+        // Stale timeout: if agent_started_at > 45 min ago and no worker found, mark as failed
+        const STALE_AGENT_MS = 45 * 60 * 1000;
+        if (agentStartedAt) {
+          const elapsed = Date.now() - new Date(agentStartedAt).getTime();
+          if (elapsed > STALE_AGENT_MS) {
+            console.log(
+              `[GET /agents] Agent stale (${Math.round(elapsed / 60000)}m), marking as failed`,
+            );
             await writeTerminalStatus('failed', execId);
             return response(200, { executionArn: arn, executionId: execId, status: 'FAILED' });
           }
         }
 
-        return response(200, { executionArn: null, executionId: null, status: null });
-      });
+        // Check agent-outputs for final status
+        if (process.env.AGENT_OUTPUTS_TABLE && execId) {
+          const outputQuery = await ddb.send(
+            new QueryCommand({
+              TableName: process.env.AGENT_OUTPUTS_TABLE,
+              KeyConditionExpression: 'executionId = :eid',
+              ExpressionAttributeValues: { ':eid': execId },
+              Limit: 1,
+            }),
+          );
+          const outputItem = outputQuery.Items?.[0];
+          if (outputItem) {
+            const s = outputItem.status;
+            const mapped = s === 'completed' ? 'SUCCEEDED' : s === 'failed' ? 'FAILED' : 'RUNNING';
+            const statusStr = mapped.toLowerCase();
+            if (mapped === 'SUCCEEDED' || mapped === 'FAILED') {
+              await writeTerminalStatus(statusStr, execId);
+            } else {
+              await updateNode({
+                label: vertexLabel,
+                id: vertexId,
+                properties: { current_agent_status: statusStr },
+              });
+            }
+            return response(200, { executionArn: arn, executionId: execId, status: mapped });
+          }
+        }
+        try {
+          const taskStatus = await getTaskStatus(arn);
+          const statusStr = taskStatus.status.toLowerCase();
+          if (taskStatus.status === 'SUCCEEDED' || taskStatus.status === 'FAILED') {
+            await writeTerminalStatus(statusStr, execId);
+          } else {
+            await updateNode({
+              label: vertexLabel,
+              id: vertexId,
+              properties: { current_agent_status: statusStr },
+            });
+          }
+          return response(200, {
+            executionArn: arn,
+            executionId: execId,
+            status: taskStatus.status,
+          });
+        } catch {
+          await writeTerminalStatus('failed', execId);
+          return response(200, { executionArn: arn, executionId: execId, status: 'FAILED' });
+        }
+      }
+
+      return response(200, { executionArn: null, executionId: null, status: null });
     }
 
     // GET /agents/{taskId}/questions
@@ -1283,15 +1262,15 @@ exports.handler = async (event) => {
       // Q&A history render questions from Neptune, so without this the question
       // would stay "pending" there and the responder would not be traceable.
       try {
-        await withNeptune(async (g) => {
-          await g
-            .V()
-            .has('Question', 'id', questionId)
-            .property(cardinality.single, 'structured_answer', structuredAnswerJson)
-            .property(cardinality.single, 'answered_by', userId)
-            .property(cardinality.single, 'answered_by_name', userName)
-            .property(cardinality.single, 'answered_at', new Date().toISOString())
-            .next();
+        await updateNode({
+          label: 'Question',
+          id: questionId,
+          properties: {
+            structured_answer: structuredAnswerJson,
+            answered_by: userId,
+            answered_by_name: userName,
+            answered_at: new Date().toISOString(),
+          },
         });
       } catch (e) {
         // The DynamoDB write above already succeeded, so the agent will see the
@@ -1383,41 +1362,63 @@ exports.handler = async (event) => {
           }
         }
       }
-      // Clear execution state from Neptune (both Project and Sprint vertices)
-      await withNeptune(async (g) => {
-        // Clear Project vertex (backward compatibility)
-        await g
-          .V()
-          .has('Project', 'current_execution_arn', taskId)
-          .properties('current_execution_arn', 'current_execution_id', 'current_execution_status')
-          .drop()
-          .next();
-        // Clear Sprint vertex — mark as cancelled with timestamp
+      // Clear execution state from the graph store (both Project and Sprint nodes)
+      try {
+        // Clear Project node (backward compatibility). Clearing a property =
+        // setting it to '' (the empty-string sentinel used throughout this store).
+        const projs = await findNodes({
+          label: 'Project',
+          property: 'current_execution_arn',
+          value: taskId,
+        });
+        for (const p of projs) {
+          await updateNode({
+            label: 'Project',
+            id: p.id,
+            properties: {
+              current_execution_arn: '',
+              current_execution_id: '',
+              current_execution_status: '',
+            },
+          });
+        }
+        // Clear Sprint nodes — mark as cancelled with timestamp
         const completedAt = new Date().toISOString();
-        const sprintVertices = await g.V().has('Sprint', 'current_execution_arn', taskId).toList();
+        const sprintVertices = await findNodes({
+          label: 'Sprint',
+          property: 'current_execution_arn',
+          value: taskId,
+        });
         for (const sv of sprintVertices) {
-          // Update AgentRun nodes BEFORE dropping execution properties
-          const runs = await g
-            .V(sv)
-            .out('HAS_AGENT_RUN')
-            .has('AgentRun', 'status', 'running')
-            .toList();
-          for (const run of runs) {
-            await g
-              .V(run)
-              .property(cardinality.single, 'status', 'cancelled')
-              .property(cardinality.single, 'completed_at', completedAt)
-              .next();
+          // Update AgentRun nodes BEFORE clearing execution properties
+          const { nodes: runNodes } = await getNeighbors({
+            label: 'Sprint',
+            id: sv.id,
+            direction: 'out',
+            edgeLabel: 'HAS_AGENT_RUN',
+          });
+          for (const run of runNodes.filter((r) => r.status === 'running')) {
+            await updateNode({
+              label: 'AgentRun',
+              id: run.id,
+              properties: { status: 'cancelled', completed_at: completedAt },
+            });
           }
           // Set cancelled status and clear execution pointers
-          await g
-            .V(sv)
-            .property(cardinality.single, 'current_agent_status', 'cancelled')
-            .property(cardinality.single, 'agent_completed_at', completedAt)
-            .next();
-          await g.V(sv).properties('current_execution_arn', 'current_execution_id').drop().next();
+          await updateNode({
+            label: 'Sprint',
+            id: sv.id,
+            properties: {
+              current_agent_status: 'cancelled',
+              agent_completed_at: completedAt,
+              current_execution_arn: '',
+              current_execution_id: '',
+            },
+          });
         }
-      }).catch((e) => console.error('Neptune cleanup on cancel failed:', e.message));
+      } catch (e) {
+        console.error('Neptune cleanup on cancel failed:', e.message);
+      }
       return response(200, { cancelled: true });
     }
 

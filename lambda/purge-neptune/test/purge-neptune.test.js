@@ -1,80 +1,97 @@
-import { beforeAll, beforeEach, afterAll, describe, it, expect, vi } from 'vitest';
-import { randomUUID } from 'node:crypto';
-import gremlin from 'gremlin';
-import { PartitionStrategy } from 'gremlin/lib/process/traversal-strategy.js';
+import { beforeEach, afterEach, describe, it, expect, vi } from 'vitest';
+import { mockClient } from 'aws-sdk-client-mock';
+import { DynamoDBDocumentClient, ScanCommand, BatchWriteCommand } from '@aws-sdk/lib-dynamodb';
 
-const PARTITION = `t-${randomUUID()}`;
+// The purge handler now empties the DynamoDB graph table (Scan + BatchWrite
+// delete) instead of dropping the Neptune graph, so this exercises the
+// DynamoDBDocumentClient via aws-sdk-client-mock (matching lambda/ws-connection).
 
-let handler;
-let conn;
-let g;
+const ddbMock = mockClient(DynamoDBDocumentClient);
+const TABLE = 'test-graph';
 
-beforeAll(async () => {
-  vi.stubEnv('GREMLIN_PARTITION', PARTITION);
-  vi.stubEnv('AWS_PROFILE', undefined);
-  ({ handler } = await import('../index.js'));
-
-  const url = `ws://${process.env.NEPTUNE_ENDPOINT}:${process.env.GREMLIN_PORT}/gremlin`;
-  conn = new gremlin.driver.DriverRemoteConnection(url);
-  g = gremlin.process.AnonymousTraversalSource.traversal()
-    .withRemote(conn)
-    .withStrategies(
-      new PartitionStrategy({
-        partitionKey: '_partition',
-        writePartition: PARTITION,
-        readPartitions: [PARTITION],
-      }),
-    );
-});
-
-afterAll(async () => {
-  vi.unstubAllEnvs();
-  await conn?.close();
-});
-
-const seed = async (n) => {
-  for (let i = 0; i < n; i++) {
-    await g.addV('Seed').property('id', `s-${randomUUID()}`).next();
-  }
+const loadHandler = async () => {
+  vi.resetModules();
+  return (await import('../index.js')).handler;
 };
 
-beforeEach(async () => {
-  await g.V().drop().next();
-});
+// A key item the way Scan(ProjectionExpression: 'scopeId, sortKey') returns it.
+const keyItem = (i) => ({ scopeId: `SPRINT#s${i}`, sortKey: `NODE#Task#t${i}` });
 
 describe('purge-neptune handler', () => {
-  it('returns 200 with dropped: 0 on an empty graph', async () => {
+  beforeEach(() => {
+    ddbMock.reset();
+    vi.stubEnv('GRAPH_TABLE', TABLE);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('returns 500 when GRAPH_TABLE is not configured', async () => {
+    vi.stubEnv('GRAPH_TABLE', undefined);
+    const handler = await loadHandler();
+    const res = await handler();
+    expect(res.statusCode).toBe(500);
+    expect(res.error).toContain('GRAPH_TABLE');
+  });
+
+  it('returns 200 with dropped: 0 on an empty table', async () => {
+    ddbMock.on(ScanCommand).resolves({ Items: [] });
+
+    const handler = await loadHandler();
     const res = await handler();
     expect(res).toEqual({ statusCode: 200, dropped: 0 });
+    expect(ddbMock.commandCalls(BatchWriteCommand)).toHaveLength(0);
   });
 
-  it('drops every vertex in the partition and reports the count', async () => {
-    await seed(5);
-    expect((await g.V().count().next()).value).toBe(5);
+  it('batch-deletes every item and reports the count', async () => {
+    const items = Array.from({ length: 5 }, (_, i) => keyItem(i));
+    ddbMock.on(ScanCommand).resolves({ Items: items });
+    ddbMock.on(BatchWriteCommand).resolves({});
 
+    const handler = await loadHandler();
     const res = await handler();
     expect(res).toEqual({ statusCode: 200, dropped: 5 });
-    expect((await g.V().count().next()).value).toBe(0);
+
+    // One BatchWrite (5 < 25 per batch), keyed by the scan's projected keys.
+    expect(ddbMock.commandCalls(BatchWriteCommand)).toHaveLength(1);
+    const requests = ddbMock.commandCalls(BatchWriteCommand)[0].args[0].input.RequestItems[TABLE];
+    expect(requests).toHaveLength(5);
+    expect(requests[0].DeleteRequest.Key).toEqual(keyItem(0));
   });
 
-  it('does not touch vertices outside its partition', async () => {
-    const otherPartition = `t-${randomUUID()}`;
-    const otherG = gremlin.process.AnonymousTraversalSource.traversal()
-      .withRemote(conn)
-      .withStrategies(
-        new PartitionStrategy({
-          partitionKey: '_partition',
-          writePartition: otherPartition,
-          readPartitions: [otherPartition],
-        }),
-      );
-    await otherG.addV('Seed').property('id', `s-${randomUUID()}`).next();
-    await seed(2);
+  it('chunks deletes into batches of 25 (BatchWriteItem limit)', async () => {
+    const items = Array.from({ length: 30 }, (_, i) => keyItem(i));
+    ddbMock.on(ScanCommand).resolves({ Items: items });
+    ddbMock.on(BatchWriteCommand).resolves({});
 
+    const handler = await loadHandler();
+    const res = await handler();
+    expect(res).toEqual({ statusCode: 200, dropped: 30 });
+    // 30 items -> two batches (25 + 5).
+    expect(ddbMock.commandCalls(BatchWriteCommand)).toHaveLength(2);
+    expect(
+      ddbMock.commandCalls(BatchWriteCommand)[0].args[0].input.RequestItems[TABLE],
+    ).toHaveLength(25);
+    expect(
+      ddbMock.commandCalls(BatchWriteCommand)[1].args[0].input.RequestItems[TABLE],
+    ).toHaveLength(5);
+  });
+
+  it('follows the Scan pagination cursor across pages', async () => {
+    ddbMock
+      .on(ScanCommand)
+      .resolvesOnce({ Items: [keyItem(0)], LastEvaluatedKey: keyItem(0) })
+      .resolvesOnce({ Items: [keyItem(1)] });
+    ddbMock.on(BatchWriteCommand).resolves({});
+
+    const handler = await loadHandler();
     const res = await handler();
     expect(res).toEqual({ statusCode: 200, dropped: 2 });
-    expect((await otherG.V().count().next()).value).toBe(1);
-
-    await otherG.V().drop().next();
+    expect(ddbMock.commandCalls(ScanCommand)).toHaveLength(2);
+    // Second scan carried the cursor from page one.
+    expect(ddbMock.commandCalls(ScanCommand)[1].args[0].input.ExclusiveStartKey).toEqual(
+      keyItem(0),
+    );
   });
 });

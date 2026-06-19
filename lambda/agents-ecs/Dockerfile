@@ -49,7 +49,13 @@ RUN curl -LsSf https://astral.sh/uv/install.sh | sh \
 COPY agents-ecs/aidlc-rules /opt/aidlc-rules
 
 # Install MCP server
-COPY agents-ecs/mcp-server-graph/package.json agents-ecs/mcp-server-graph/index.js agents-ecs/mcp-server-graph/merge-task-branches.js agents-ecs/mcp-server-graph/create-repo-prs.js /opt/mcp-server-graph/
+# graph-ddb.js is the DynamoDB graph client. The ECS image cannot see lambda/shared
+# at runtime, so a copy is vendored as a sibling of the server (mirrors the existing
+# whitelist-inlining convention); index.js requires it via ./graph-ddb. The vendored
+# copy is kept byte-identical to lambda/shared/graph-ddb.js by a drift-guard test
+# (mcp-server-graph-packaging.test.js). Its only deps (@aws-sdk/client-dynamodb,
+# @aws-sdk/lib-dynamodb) are already in package.json.
+COPY agents-ecs/mcp-server-graph/package.json agents-ecs/mcp-server-graph/index.js agents-ecs/mcp-server-graph/merge-task-branches.js agents-ecs/mcp-server-graph/create-repo-prs.js agents-ecs/mcp-server-graph/graph-ddb.js /opt/mcp-server-graph/
 RUN cd /opt/mcp-server-graph && npm install --production
 
 # Install ACP client (includes drivers)

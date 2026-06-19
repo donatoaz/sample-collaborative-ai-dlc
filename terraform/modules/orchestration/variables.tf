@@ -59,6 +59,16 @@ variable "agent_questions_table_arn" {
   type        = string
 }
 
+variable "graph_table_name" {
+  description = "DynamoDB graph table name"
+  type        = string
+}
+
+variable "graph_table_arn" {
+  description = "DynamoDB graph table ARN"
+  type        = string
+}
+
 variable "connections_table_name" {
   description = "DynamoDB connections table name"
   type        = string

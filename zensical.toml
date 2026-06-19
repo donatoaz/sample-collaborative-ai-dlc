@@ -18,6 +18,8 @@ nav = [
     "concepts/inception.md",
     "concepts/construction.md",
     "concepts/review.md",
+    "concepts/graph-store-migration.md",
+    "concepts/open-decisions.md",
   ] },
   { "Using the Platform" = [
     "using-the-platform/organizations-and-projects.md",

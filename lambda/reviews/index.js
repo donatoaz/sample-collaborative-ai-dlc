@@ -1,21 +1,10 @@
-const gremlin = require('gremlin');
 const { randomUUID } = require('crypto');
-const { fromNodeProviderChain } = require('@aws-sdk/credential-providers');
-const { getUrlAndHeaders } = require('gremlin-aws-sigv4/lib/utils');
 const { buildResponse } = require('./shared/response');
+const { listNodes, getNode, addNode, updateNode, addEdge } = require('./shared/graph-ddb');
 
-const DriverRemoteConnection = gremlin.driver.DriverRemoteConnection;
-const traversal = gremlin.process.AnonymousTraversalSource.traversal;
-const { cardinality } = gremlin.process;
-const { order: Order } = gremlin.process;
-
-const getConnection = async () => {
-  const host = process.env.NEPTUNE_ENDPOINT;
-  const credentials = await fromNodeProviderChain()();
-  credentials.region = process.env.AWS_REGION || 'us-east-1';
-  const connInfo = getUrlAndHeaders(host, '8182', credentials, '/gremlin', 'wss');
-  return new DriverRemoteConnection(connInfo.url, { headers: connInfo.headers });
-};
+// Multi-tenant partitioning (the Gremlin PartitionStrategy / GREMLIN_PARTITION)
+// is deferred — the DynamoDB graph store does not replicate it. See the graph
+// migration open-decisions doc (D7).
 
 // NOTE (known design constraint, tracked): the review verdict is sprint-wide —
 // exactly one active Review per Sprint — so a single `status` aggregates quality
@@ -25,92 +14,71 @@ const getConnection = async () => {
 // Splitting the model into per-repo Review nodes is deferred.
 const { VALID_REVIEW_STATUSES: VALID_STATUSES } = require('./shared/review-statuses');
 
-const mapReview = (v) => ({
-  id: v.get('id')?.[0] || '',
-  status: v.get('status')?.[0] || 'PENDING',
-  comments: v.get('comments')?.[0] || '',
-  blindReview: v.get('blind_review')?.[0] || null,
-  blindStatus: v.get('blind_status')?.[0] || 'PENDING',
-  blindRiskScore: v.get('blind_risk_score')?.[0] || v.get('risk_score')?.[0] || null,
-  blindRiskReasoning: v.get('blind_risk_reasoning')?.[0] || v.get('risk_reasoning')?.[0] || '',
-  fullReview: v.get('full_review')?.[0] || null,
-  fullStatus: v.get('full_status')?.[0] || 'PENDING',
-  fullRiskScore: v.get('full_risk_score')?.[0] || v.get('risk_score')?.[0] || null,
-  fullRiskReasoning: v.get('full_risk_reasoning')?.[0] || v.get('risk_reasoning')?.[0] || '',
-  stale: v.get('stale')?.[0] === 'true',
-  staleAt: v.get('stale_at')?.[0] || null,
-  sprintId: v.get('sprint_id')?.[0] || '',
+const mapReview = (n) => ({
+  id: n.id || '',
+  status: n.status || 'PENDING',
+  comments: n.comments || '',
+  blindReview: n.blind_review || null,
+  blindStatus: n.blind_status || 'PENDING',
+  blindRiskScore: n.blind_risk_score || n.risk_score || null,
+  blindRiskReasoning: n.blind_risk_reasoning || n.risk_reasoning || '',
+  fullReview: n.full_review || null,
+  fullStatus: n.full_status || 'PENDING',
+  fullRiskScore: n.full_risk_score || n.risk_score || null,
+  fullRiskReasoning: n.full_risk_reasoning || n.risk_reasoning || '',
+  stale: n.stale === 'true',
+  staleAt: n.stale_at || null,
+  sprintId: n.sprint_id || '',
 });
 
 exports.handler = async (event) => {
   const res = buildResponse(event);
   if (event.httpMethod === 'OPTIONS') return res(200, {});
 
-  let conn;
   try {
-    conn = await getConnection();
-    const g = traversal().withRemote(conn);
     const { httpMethod, pathParameters, body } = event;
     const { sprintId } = pathParameters || {};
 
     switch (httpMethod) {
       case 'GET': {
         // Return the active (non-stale) review. If all are stale, return the most
-        // recent one. valueMap().toList() order is NOT guaranteed by the graph
-        // engine, so order by stale_at desc. The active review has no stale_at, so
-        // coalesce to '' keeps it in the list (order().by(missingKey) would
-        // otherwise drop it); it is selected by the .find() below regardless.
-        const allReviews = await g
-          .V()
-          .has('Sprint', 'id', sprintId)
-          .out('HAS_REVIEW')
-          .hasLabel('Review')
-          .order()
-          .by(
-            gremlin.process.statics.coalesce(
-              gremlin.process.statics.values('stale_at'),
-              gremlin.process.statics.constant(''),
-            ),
-            Order.desc,
-          )
-          .valueMap()
-          .toList();
+        // recent one. List order is not guaranteed, so sort by stale_at desc. The
+        // active review has no stale_at, so coalesce to '' keeps it in the list;
+        // it is selected by the .find() below regardless.
+        const allReviews = await listNodes({ sprintId, label: 'Review' });
+        allReviews.sort((a, b) => String(b.stale_at || '').localeCompare(String(a.stale_at || '')));
         if (allReviews.length === 0) return res(200, null);
-        const activeReview = allReviews.find((v) => v.get('stale')?.[0] !== 'true');
-        // All stale: return the most recent. With Order.desc on stale_at the newest
-        // is at index 0 (allReviews[length-1] would be the oldest).
+        const activeReview = allReviews.find((n) => n.stale !== 'true');
+        // All stale: return the most recent. With desc sort on stale_at the newest
+        // is at index 0.
         return res(200, mapReview(activeReview || allReviews[0]));
       }
 
       case 'POST': {
         // Only block if a non-stale review already exists
-        const existing = await g
-          .V()
-          .has('Sprint', 'id', sprintId)
-          .out('HAS_REVIEW')
-          .hasLabel('Review')
-          .not(gremlin.process.statics.has('stale', 'true'))
-          .count()
-          .next();
-        if (existing.value > 0) return res(409, { error: 'Review already exists for this sprint' });
+        const existing = await listNodes({ sprintId, label: 'Review' });
+        const activeCount = existing.filter((n) => n.stale !== 'true').length;
+        if (activeCount > 0) return res(409, { error: 'Review already exists for this sprint' });
 
         const data = JSON.parse(body || '{}');
         const id = randomUUID();
 
-        await g
-          .V()
-          .has('Sprint', 'id', sprintId)
-          .as('s')
-          .addV('Review')
-          .property('id', id)
-          .property('status', 'PENDING')
-          .property('comments', data.comments || '')
-          .property('sprint_id', sprintId)
-          .as('rv')
-          .addE('HAS_REVIEW')
-          .from_('s')
-          .to('rv')
-          .next();
+        await addNode({
+          scope: { sprintId },
+          label: 'Review',
+          id,
+          properties: {
+            status: 'PENDING',
+            comments: data.comments || '',
+            sprint_id: sprintId,
+          },
+        });
+        await addEdge({
+          scope: { sprintId },
+          edgeLabel: 'HAS_REVIEW',
+          from: { label: 'Sprint', id: sprintId },
+          to: { label: 'Review', id },
+        });
 
         return res(201, { id, status: 'PENDING', comments: data.comments || '', sprintId });
       }
@@ -118,16 +86,11 @@ exports.handler = async (event) => {
       case 'PUT': {
         const raw = JSON.parse(body);
 
-        const review = await g
-          .V()
-          .has('Sprint', 'id', sprintId)
-          .out('HAS_REVIEW')
-          .hasLabel('Review')
-          .not(gremlin.process.statics.has('stale', 'true'))
-          .next();
-        if (!review.value) return res(404, { error: 'Review not found' });
+        const reviews = await listNodes({ sprintId, label: 'Review' });
+        const review = reviews.find((n) => n.stale !== 'true');
+        if (!review) return res(404, { error: 'Review not found' });
 
-        const reviewId = review.value.id;
+        const reviewId = review.id;
 
         // Agent-written fields are system-write-only (set by review agents via MCP tools).
         // Users may update status (human verdict), comments, and edges.
@@ -146,94 +109,70 @@ exports.handler = async (event) => {
           ? raw
           : Object.fromEntries(Object.entries(raw).filter(([k]) => !SYSTEM_FIELDS.includes(k)));
 
+        const props = {};
         if (data.status) {
           if (!VALID_STATUSES.includes(data.status)) return res(400, { error: 'Invalid status' });
-          await g.V(reviewId).property(cardinality.single, 'status', data.status).next();
+          props.status = data.status;
         }
-        if (data.comments !== undefined)
-          await g.V(reviewId).property(cardinality.single, 'comments', data.comments).next();
-        if (data.blindReview !== undefined)
-          await g.V(reviewId).property(cardinality.single, 'blind_review', data.blindReview).next();
+        if (data.comments !== undefined) props.comments = data.comments;
+        if (data.blindReview !== undefined) props.blind_review = data.blindReview;
         if (data.blindStatus) {
           if (!VALID_STATUSES.includes(data.blindStatus))
             return res(400, { error: 'Invalid blind status' });
-          await g.V(reviewId).property(cardinality.single, 'blind_status', data.blindStatus).next();
+          props.blind_status = data.blindStatus;
         }
-        if (data.blindRiskScore !== undefined)
-          await g
-            .V(reviewId)
-            .property(cardinality.single, 'blind_risk_score', data.blindRiskScore)
-            .next();
+        if (data.blindRiskScore !== undefined) props.blind_risk_score = data.blindRiskScore;
         if (data.blindRiskReasoning !== undefined)
-          await g
-            .V(reviewId)
-            .property(cardinality.single, 'blind_risk_reasoning', data.blindRiskReasoning)
-            .next();
-        if (data.fullReview !== undefined)
-          await g.V(reviewId).property(cardinality.single, 'full_review', data.fullReview).next();
+          props.blind_risk_reasoning = data.blindRiskReasoning;
+        if (data.fullReview !== undefined) props.full_review = data.fullReview;
         if (data.fullStatus) {
           if (!VALID_STATUSES.includes(data.fullStatus))
             return res(400, { error: 'Invalid full status' });
-          await g.V(reviewId).property(cardinality.single, 'full_status', data.fullStatus).next();
+          props.full_status = data.fullStatus;
         }
-        if (data.fullRiskScore !== undefined)
-          await g
-            .V(reviewId)
-            .property(cardinality.single, 'full_risk_score', data.fullRiskScore)
-            .next();
+        if (data.fullRiskScore !== undefined) props.full_risk_score = data.fullRiskScore;
         if (data.fullRiskReasoning !== undefined)
-          await g
-            .V(reviewId)
-            .property(cardinality.single, 'full_risk_reasoning', data.fullRiskReasoning)
-            .next();
+          props.full_risk_reasoning = data.fullRiskReasoning;
+
+        if (Object.keys(props).length > 0) {
+          await updateNode({ label: 'Review', id: reviewId, properties: props });
+        }
 
         // Add REVIEWS edges to code files
         if (data.codeFileIds) {
           for (const cfId of data.codeFileIds) {
-            await g
-              .V(reviewId)
-              .as('rv')
-              .V()
-              .has('CodeFile', 'id', cfId)
-              .as('cf')
-              .addE('REVIEWS')
-              .from_('rv')
-              .to('cf')
-              .next();
+            await addEdge({
+              scope: { sprintId },
+              edgeLabel: 'REVIEWS',
+              from: { label: 'Review', id: reviewId },
+              to: { label: 'CodeFile', id: cfId },
+            });
           }
         }
         // Add VALIDATES edges to requirements/stories
         if (data.requirementIds) {
           for (const rId of data.requirementIds) {
-            await g
-              .V(reviewId)
-              .as('rv')
-              .V()
-              .has('Requirement', 'id', rId)
-              .as('r')
-              .addE('VALIDATES')
-              .from_('rv')
-              .to('r')
-              .next();
+            await addEdge({
+              scope: { sprintId },
+              edgeLabel: 'VALIDATES',
+              from: { label: 'Review', id: reviewId },
+              to: { label: 'Requirement', id: rId },
+            });
           }
         }
         if (data.userStoryIds) {
           for (const usId of data.userStoryIds) {
-            await g
-              .V(reviewId)
-              .as('rv')
-              .V()
-              .has('UserStory', 'id', usId)
-              .as('us')
-              .addE('VALIDATES')
-              .from_('rv')
-              .to('us')
-              .next();
+            await addEdge({
+              scope: { sprintId },
+              edgeLabel: 'VALIDATES',
+              from: { label: 'Review', id: reviewId },
+              to: { label: 'UserStory', id: usId },
+            });
           }
         }
 
-        const updated = await g.V(reviewId).valueMap().next();
-        return res(200, mapReview(updated.value));
+        const updated = await getNode({ label: 'Review', id: reviewId });
+        return res(200, mapReview(updated));
       }
 
       default:
@@ -242,10 +181,5 @@ exports.handler = async (event) => {
   } catch (err) {
     console.error('Error:', err);
     return res(500, { error: 'Internal server error' });
-  } finally {
-    if (conn)
-      try {
-        await conn.close();
-      } catch {}
   }
 };

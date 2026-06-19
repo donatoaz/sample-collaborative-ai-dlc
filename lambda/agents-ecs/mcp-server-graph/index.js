@@ -8,24 +8,15 @@ const {
   ApiGatewayManagementApiClient,
   PostToConnectionCommand,
 } = require('@aws-sdk/client-apigatewaymanagementapi');
-const gremlin = require('gremlin');
-const { fromNodeProviderChain } = require('@aws-sdk/credential-providers');
-const { getUrlAndHeaders } = require('gremlin-aws-sigv4/lib/utils');
 const fs = require('fs');
 const { createPrsForRepos, missingRepos } = require('./create-repo-prs');
+// Shared DynamoDB adjacency-list graph client. Vendored into the image next to
+// this file at build time (the Dockerfile copies lambda/shared/graph-ddb.js into
+// /opt/mcp-server-graph); reads its table name from process.env.GRAPH_TABLE.
+const graph = require('./graph-ddb');
 
 const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({}));
 const lambda = new LambdaClient({});
-
-const traversal = gremlin.process.AnonymousTraversalSource.traversal;
-const DriverRemoteConnection = gremlin.driver.DriverRemoteConnection;
-const {
-  t: { label: T_label },
-  P,
-  order: Order,
-  cardinality,
-} = gremlin.process;
-const __ = gremlin.process.statics;
 
 const LOG_FILE = '/tmp/mcp-graph.log';
 const POLL_INTERVAL_MS = 3000;
@@ -37,26 +28,13 @@ console.error = (...args) => {
   } catch {}
 };
 
-function toNeptuneSignerCredentials(credentials, region) {
-  return {
-    accessKeyId: credentials.accessKeyId,
-    accessKey: credentials.accessKeyId,
-    secretAccessKey: credentials.secretAccessKey,
-    secretKey: credentials.secretAccessKey,
-    sessionToken: credentials.sessionToken,
-    region,
-  };
-}
-
 const env = {
-  neptuneEndpoint: process.env.NEPTUNE_ENDPOINT,
   projectId: process.env.PROJECT_ID,
   sprintId: process.env.SPRINT_ID,
   questionsTable: process.env.QUESTIONS_TABLE,
   connectionsTable: process.env.CONNECTIONS_TABLE,
   websocketEndpoint: process.env.WEBSOCKET_ENDPOINT,
   submitQuestionLambda: process.env.SUBMIT_QUESTION_LAMBDA,
-  region: process.env.AWS_REGION || 'us-east-1',
   gitToken: process.env.GIT_TOKEN || '',
   gitRepo: process.env.GIT_REPO || '',
   gitRepos: (() => {
@@ -84,83 +62,65 @@ function parseOwnerRepo(s) {
   return { owner: parts[0], repo: parts[1] };
 }
 
-// --- Neptune helpers (persistent connection with auto-reconnect) ---
-let _conn = null;
-let _g = null;
+// --- Graph helpers ---
+// All graph access now goes through the shared DynamoDB adjacency-list client
+// (`graph`). It returns clean node objects ({ id, label, ...props }) and edge
+// objects ({ source, target, label, ... }) directly, so the old Gremlin
+// connection machinery and the valueMap->object `propsToObj` shim are gone.
 
-async function getConnection() {
-  const creds = await fromNodeProviderChain()();
-  const signerCreds = toNeptuneSignerCredentials(creds, env.region);
-  const info = getUrlAndHeaders(env.neptuneEndpoint, '8182', signerCreds, '/gremlin', 'wss');
-  return new DriverRemoteConnection(info.url, { headers: info.headers });
+// Scope for a sprint-contained artifact. Almost every node/edge the MCP server
+// writes lives inside the current sprint's partition.
+const sprintScope = (sprintId = env.sprintId) => ({ sprintId });
+// Scope for project-level edges (HAS_SPRINT, CARRIED_FROM) — see the migration
+// design doc's scope table.
+const projectScope = (projectId = env.projectId) => ({ projectId });
+
+// Cross-cutting edges live in the PROJECT# partition; every other edge is
+// internal to a sprint. (See the migration design doc's scope table.) Used to
+// scope agent-supplied edges in add_node / add_edge.
+const PROJECT_SCOPED_EDGES = new Set(['HAS_SPRINT', 'HAS_MEMBER', 'HAS_REPO', 'CARRIED_FROM']);
+const edgeScope = (edgeLabel) =>
+  PROJECT_SCOPED_EDGES.has(edgeLabel) ? projectScope() : sprintScope();
+
+// Labels that hang off a Sprint via CONTAINS (used for artifact counts). Review,
+// PullRequest and PRGroup are linked via HAS_REVIEW/HAS_PR/HAS_PR_GROUP, not
+// CONTAINS, so they are intentionally excluded — matching the old
+// Sprint.out('CONTAINS').groupCount() which only saw CONTAINS children.
+const CONTAINS_CHILD_LABELS = [
+  'Requirement',
+  'UserStory',
+  'Task',
+  'CodeFile',
+  'Question',
+  'GeneralInfo',
+];
+
+// Sprints in this project other than the current one, newest first — the shared
+// shape behind the old Project.out('HAS_SPRINT').has(id neq current).order(created_at desc).
+async function previousSprints() {
+  const { nodes } = await graph.getNeighbors({
+    label: 'Project',
+    id: env.projectId,
+    direction: 'out',
+    edgeLabel: 'HAS_SPRINT',
+  });
+  return nodes
+    .filter((n) => n.label === 'Sprint' && n.id !== env.sprintId)
+    .toSorted((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
 }
 
-async function ensureConnection() {
-  if (_conn && _g) {
-    // Verify the connection is still alive with a lightweight query
-    try {
-      await _g.V().limit(0).toList();
-      return _g;
-    } catch (e) {
-      console.error('[neptune] Connection stale, reconnecting:', e.message);
-      try {
-        await _conn.close();
-      } catch {}
-      _conn = null;
-      _g = null;
-    }
+// Upsert a sprint-scoped node, mirroring the old Gremlin
+// `.fold().coalesce(unfold(), addV(...creationOnly)).property(...mutable)`:
+// existing nodes keep their `creationOnly` attrs (e.g. created_at) and only get
+// `mutable` updated; new nodes are created with both. Returns the resulting node.
+async function upsertNode({ scope = sprintScope(), label, id, creationOnly = {}, mutable = {} }) {
+  const existing = await graph.getNode({ label, id });
+  if (existing) {
+    return Object.keys(mutable).length
+      ? await graph.updateNode({ label, id, properties: mutable })
+      : existing;
   }
-  _conn = await getConnection();
-  _g = traversal().withRemote(_conn);
-  console.error('[neptune] New persistent connection established');
-  return _g;
-}
-
-async function withGraph(fn) {
-  try {
-    const g = await ensureConnection();
-    return await fn(g);
-  } catch (e) {
-    // On connection-level errors, reset and retry once
-    if (
-      e.message &&
-      (e.message.includes('WebSocket') ||
-        e.message.includes('Connection') ||
-        e.message.includes('ECONNRESET'))
-    ) {
-      console.error('[neptune] Connection error, retrying:', e.message);
-      try {
-        if (_conn) await _conn.close();
-      } catch {}
-      _conn = null;
-      _g = null;
-      const g = await ensureConnection();
-      return await fn(g);
-    }
-    throw e;
-  }
-}
-
-function propsToObj(props) {
-  const o = {};
-  if (props) {
-    // First pass: collect user-defined string-keyed properties
-    props.forEach((v, k) => {
-      if (typeof k === 'string') {
-        o[k] = Array.isArray(v) ? v[0] : v;
-      }
-    });
-    // Second pass: only add T.id/T.label if no user property with the same name exists
-    props.forEach((v, k) => {
-      if (typeof k === 'object' && k.typeName === 'T') {
-        const name = k.elementName; // 'id' or 'label'
-        if (!(name in o)) {
-          o[name] = Array.isArray(v) ? v[0] : v;
-        }
-      }
-    });
-  }
-  return o;
+  return graph.addNode({ scope, label, id, properties: { ...creationOnly, ...mutable } });
 }
 
 function ok(data) {
@@ -262,11 +222,9 @@ Valid labels: ${VALID_LABELS.join(', ')}.`,
   },
   async ({ label, id }) => {
     try {
-      return await withGraph(async (g) => {
-        const r = await g.V().has(label, 'id', id).valueMap(true).next();
-        if (!r.value) return err(`${label} with id "${id}" not found`);
-        return ok(propsToObj(r.value));
-      });
+      const node = await graph.getNode({ label, id });
+      if (!node) return err(`${label} with id "${id}" not found`);
+      return ok(node);
     } catch (e) {
       return err(e.message);
     }
@@ -283,24 +241,28 @@ Valid labels: ${VALID_LABELS.join(', ')}.`,
   },
   async ({ label }) => {
     try {
-      return await withGraph(async (g) => {
-        let q;
-        if (label === 'Sprint') {
-          q = g.V().has('Project', 'id', env.projectId).out('HAS_SPRINT');
-        } else if (label === 'Project') {
-          q = g.V().has('Project', 'id', env.projectId);
-        } else if (label === 'Review') {
-          q = g.V().has('Sprint', 'id', env.sprintId).out('HAS_REVIEW');
-        } else if (label === 'PullRequest') {
-          q = g.V().has('Sprint', 'id', env.sprintId).out('HAS_PR');
-        } else if (label === 'PRGroup') {
-          q = g.V().has('Sprint', 'id', env.sprintId).out('HAS_PR_GROUP');
-        } else {
-          q = g.V().has('Sprint', 'id', env.sprintId).out('CONTAINS').hasLabel(label);
-        }
-        const list = await q.valueMap(true).toList();
-        return ok(list.map(propsToObj));
-      });
+      if (label === 'Project') {
+        // Project is a single project-scoped node; mirror the old one-element list.
+        const node = await graph.getNode({ label: 'Project', id: env.projectId });
+        return ok(node ? [node] : []);
+      }
+      if (label === 'Sprint') {
+        // Sprints are project-scoped, reached from the Project via HAS_SPRINT.
+        const { nodes } = await graph.getNeighbors({
+          label: 'Project',
+          id: env.projectId,
+          direction: 'out',
+          edgeLabel: 'HAS_SPRINT',
+        });
+        return ok(nodes);
+      }
+      // All remaining labels (Requirement/UserStory/Task/CodeFile/Review/
+      // PullRequest/PRGroup/Question/GeneralInfo/AgentRun) are sprint-scoped, so
+      // they live in this sprint's partition under NODE#<label>#. Listing by
+      // label within the scope is equivalent to the old
+      // Sprint.out(CONTAINS|HAS_REVIEW|HAS_PR|HAS_PR_GROUP).hasLabel(label).
+      const nodes = await graph.listNodes({ sprintId: env.sprintId, label });
+      return ok(nodes);
     } catch (e) {
       return err(e.message);
     }
@@ -329,13 +291,10 @@ Valid edge labels: ${VALID_EDGES.join(', ')}.`,
   },
   async ({ label, id, direction, edgeLabel }) => {
     try {
-      return await withGraph(async (g) => {
-        let q = g.V().has(label, 'id', id);
-        const step = direction === 'in' ? 'in_' : direction === 'both' ? 'both' : 'out';
-        q = edgeLabel ? q[step](edgeLabel) : q[step]();
-        const list = await q.valueMap(true).toList();
-        return ok(list.map(propsToObj));
-      });
+      // Old behaviour returned just the neighbour vertices (valueMap list), so
+      // surface only the resolved neighbour nodes from the client.
+      const { nodes } = await graph.getNeighbors({ label, id, direction, edgeLabel });
+      return ok(nodes);
     } catch (e) {
       return err(e.message);
     }
@@ -350,55 +309,33 @@ dependency chain of the sprint at a glance.`,
   {},
   async () => {
     try {
-      return await withGraph(async (g) => {
-        const vertices = await g
-          .V()
-          .has('Sprint', 'id', env.sprintId)
-          .union(__.out('CONTAINS'), __.out('HAS_REVIEW'), __.out('HAS_PR'), __.out('HAS_PR_GROUP'))
-          .project('id', 'label', 'props')
-          .by('id')
-          .by(T_label)
-          .by(__.valueMap())
-          .toList();
-
-        const nodeIds = vertices.map((v) => v.get('id'));
-        if (!nodeIds.length) return ok({ nodes: [], edges: [] });
-
-        const edges = await g
-          .V()
-          .has('Sprint', 'id', env.sprintId)
-          .union(__.out('CONTAINS'), __.out('HAS_REVIEW'), __.out('HAS_PR'), __.out('HAS_PR_GROUP'))
-          .bothE()
-          .where(__.otherV().has('id', P.within(...nodeIds)))
-          .project('source', 'target', 'label')
-          .by(__.outV().values('id'))
-          .by(__.inV().values('id'))
-          .by(T_label)
-          .dedup()
-          .toList();
-
-        const nodes = vertices.map((v) => ({
-          id: v.get('id'),
-          label: v.get('label'),
-          ...propsToObj(v.get('props')),
-        }));
-        const edgeList = edges
-          .filter(
-            (e) => !['CONTAINS', 'HAS_REVIEW', 'HAS_PR', 'HAS_PR_GROUP'].includes(e.get('label')),
-          )
-          .map((e) => ({
-            source: e.get('source'),
-            target: e.get('target'),
-            label: e.get('label'),
-          }));
-
-        return ok({ nodes, edges: edgeList });
-      });
+      return ok(buildSprintGraph(await graph.getSprintGraph({ sprintId: env.sprintId })));
     } catch (e) {
       return err(e.message);
     }
   },
 );
+
+// Project the client's whole-sprint subgraph onto the public { nodes, edges }
+// shape these tools have always returned:
+//  - drop the Sprint node itself (the old query started from the Sprint's
+//    children, never including the Sprint vertex);
+//  - drop the structural anchor edges (CONTAINS / HAS_REVIEW / HAS_PR /
+//    HAS_PR_GROUP), keeping only the semantic edges between contained nodes
+//    (BREAKS_INTO, IMPLEMENTED_BY, DEPENDS_ON, GROUPS, REVIEWS, VALIDATES, ...);
+//  - reduce each edge to { source, target, label }.
+const STRUCTURAL_EDGES = ['CONTAINS', 'HAS_REVIEW', 'HAS_PR', 'HAS_PR_GROUP'];
+function buildSprintGraph({ nodes, edges }) {
+  const contained = nodes.filter((n) => n.label !== 'Sprint');
+  const containedIds = new Set(contained.map((n) => n.id));
+  const edgeList = edges
+    .filter((e) => !STRUCTURAL_EDGES.includes(e.label))
+    // Keep only edges whose both endpoints are contained nodes (the old query
+    // bounded edges to the contained set via where(otherV within nodeIds)).
+    .filter((e) => containedIds.has(e.source) && containedIds.has(e.target))
+    .map((e) => ({ source: e.source, target: e.target, label: e.label }));
+  return { nodes: contained, edges: edgeList };
+}
 
 // ─── LOOKUP ───
 
@@ -413,10 +350,8 @@ Use this when you need to find nodes by title, status, file_path, or any other p
   },
   async ({ label, property, value }) => {
     try {
-      return await withGraph(async (g) => {
-        const list = await g.V().hasLabel(label).has(property, value).valueMap(true).toList();
-        return ok(list.map(propsToObj));
-      });
+      const nodes = await graph.findNodes({ label, property, value });
+      return ok(nodes);
     } catch (e) {
       return err(e.message);
     }
@@ -433,44 +368,44 @@ Use this to understand the full implementation lineage of a requirement.`,
   },
   async ({ requirementId }) => {
     try {
-      return await withGraph(async (g) => {
-        const req = await g.V().has('Requirement', 'id', requirementId).valueMap(true).next();
-        if (!req.value) return err(`Requirement "${requirementId}" not found`);
+      const req = await graph.getNode({ label: 'Requirement', id: requirementId });
+      if (!req) return err(`Requirement "${requirementId}" not found`);
 
-        const stories = await g
-          .V()
-          .has('Requirement', 'id', requirementId)
-          .out('BREAKS_INTO')
-          .hasLabel('UserStory')
-          .valueMap(true)
-          .toList();
-
-        const chain = { requirement: propsToObj(req.value), stories: [] };
-        for (const s of stories) {
-          const storyObj = propsToObj(s);
-          const tasks = await g
-            .V()
-            .has('UserStory', 'id', storyObj.id)
-            .out('BREAKS_INTO')
-            .hasLabel('Task')
-            .valueMap(true)
-            .toList();
-          const taskList = [];
-          for (const t of tasks) {
-            const taskObj = propsToObj(t);
-            const files = await g
-              .V()
-              .has('Task', 'id', taskObj.id)
-              .out('IMPLEMENTED_BY')
-              .hasLabel('CodeFile')
-              .valueMap(true)
-              .toList();
-            taskList.push({ ...taskObj, codeFiles: files.map(propsToObj) });
-          }
-          chain.stories.push({ ...storyObj, tasks: taskList });
-        }
-        return ok(chain);
+      // Requirement --BREAKS_INTO--> UserStory (filter the neighbour set by
+      // label, mirroring the old .out('BREAKS_INTO').hasLabel('UserStory')).
+      const { nodes: storyNodes } = await graph.getNeighbors({
+        label: 'Requirement',
+        id: requirementId,
+        direction: 'out',
+        edgeLabel: 'BREAKS_INTO',
       });
+      const stories = storyNodes.filter((n) => n.label === 'UserStory');
+
+      const chain = { requirement: req, stories: [] };
+      for (const storyObj of stories) {
+        // UserStory --BREAKS_INTO--> Task
+        const { nodes: taskNodes } = await graph.getNeighbors({
+          label: 'UserStory',
+          id: storyObj.id,
+          direction: 'out',
+          edgeLabel: 'BREAKS_INTO',
+        });
+        const tasks = taskNodes.filter((n) => n.label === 'Task');
+        const taskList = [];
+        for (const taskObj of tasks) {
+          // Task --IMPLEMENTED_BY--> CodeFile
+          const { nodes: fileNodes } = await graph.getNeighbors({
+            label: 'Task',
+            id: taskObj.id,
+            direction: 'out',
+            edgeLabel: 'IMPLEMENTED_BY',
+          });
+          const codeFiles = fileNodes.filter((n) => n.label === 'CodeFile');
+          taskList.push({ ...taskObj, codeFiles });
+        }
+        chain.stories.push({ ...storyObj, tasks: taskList });
+      }
+      return ok(chain);
     } catch (e) {
       return err(e.message);
     }
@@ -510,37 +445,30 @@ Use this to update status, description, title, or any mutable property.`,
         }
       }
 
-      return await withGraph(async (g) => {
-        const exists = await g.V().has(label, 'id', id).hasNext();
-        if (!exists) return err(`${label} with id "${id}" not found`);
-
-        // Auto-clear task_execution_status when a Task reaches a terminal status.
-        // This prevents done/failed tasks from appearing as "RUNNING" and blocking
-        // get_unblocked_tasks from finding dependent tasks.
-        if (label === 'Task' && properties.status && !properties.task_execution_status) {
-          const terminalMap = { done: 'COMPLETED', failed: 'FAILED' };
-          if (terminalMap[properties.status]) {
-            properties.task_execution_status = terminalMap[properties.status];
-          }
+      // Auto-clear task_execution_status when a Task reaches a terminal status.
+      // This prevents done/failed tasks from appearing as "RUNNING" and blocking
+      // get_unblocked_tasks from finding dependent tasks.
+      if (label === 'Task' && properties.status && !properties.task_execution_status) {
+        const terminalMap = { done: 'COMPLETED', failed: 'FAILED' };
+        if (terminalMap[properties.status]) {
+          properties.task_execution_status = terminalMap[properties.status];
         }
+      }
 
-        let q = g.V().has(label, 'id', id);
-        for (const [k, v] of Object.entries(properties)) {
-          q = q.property(cardinality.single, k, v);
-        }
-        await q.next();
-        const updated = await g.V().has(label, 'id', id).valueMap(true).next();
+      // updateNode returns null when the node does not exist (it locates the
+      // node via GSI1 first), preserving the old hasNext() existence guard.
+      const updated = await graph.updateNode({ label, id, properties });
+      if (!updated) return err(`${label} with id "${id}" not found`);
 
-        // Broadcast artifact.updated so the frontend Kanban board refreshes immediately
-        // (e.g. when a Task moves to in_progress, done, or failed).
-        broadcastEvent('artifact.updated', {
-          sprintId: env.sprintId,
-          artifactType: label,
-          artifactId: id,
-        }).catch(() => {});
+      // Broadcast artifact.updated so the frontend Kanban board refreshes immediately
+      // (e.g. when a Task moves to in_progress, done, or failed).
+      broadcastEvent('artifact.updated', {
+        sprintId: env.sprintId,
+        artifactType: label,
+        artifactId: id,
+      }).catch(() => {});
 
-        return ok(propsToObj(updated.value));
-      });
+      return ok(updated);
     } catch (e) {
       return err(e.message);
     }
@@ -578,71 +506,66 @@ To ask questions, use the \`ask_question\` tool instead — do NOT create Questi
   },
   async ({ label, id, properties, edges: edgeDefs }) => {
     try {
-      return await withGraph(async (g) => {
-        let q = g
-          .addV(label)
-          .property(cardinality.single, 'id', id)
-          .property(cardinality.single, 'sprint_id', env.sprintId);
-        for (const [k, v] of Object.entries(properties)) q = q.property(cardinality.single, k, v);
-        q = q.property(cardinality.single, 'createdAt', new Date().toISOString());
-        await q.next();
+      // New artifact nodes are sprint-scoped and carry sprint_id + createdAt,
+      // matching the old addV(...).property('id'/'sprint_id'/.../'createdAt').
+      const created = await graph.addNode({
+        scope: sprintScope(),
+        label,
+        id,
+        properties: { ...properties, sprint_id: env.sprintId, createdAt: new Date().toISOString() },
+      });
 
-        const sprintEdgeLabel =
-          label === 'Review'
-            ? 'HAS_REVIEW'
-            : label === 'PullRequest'
-              ? 'HAS_PR'
-              : label === 'PRGroup'
-                ? 'HAS_PR_GROUP'
-                : 'CONTAINS';
-        await g
-          .V()
-          .has('Sprint', 'id', env.sprintId)
-          .addE(sprintEdgeLabel)
-          .to(__.V().has(label, 'id', id))
-          .next();
+      // Anchor edge from the Sprint, picking the structural label by node type.
+      const sprintEdgeLabel =
+        label === 'Review'
+          ? 'HAS_REVIEW'
+          : label === 'PullRequest'
+            ? 'HAS_PR'
+            : label === 'PRGroup'
+              ? 'HAS_PR_GROUP'
+              : 'CONTAINS';
+      await graph.addEdge({
+        scope: sprintScope(),
+        edgeLabel: sprintEdgeLabel,
+        from: { label: 'Sprint', id: env.sprintId },
+        to: { label, id },
+      });
 
-        // Create optional edges to/from existing nodes
-        if (edgeDefs && edgeDefs.length > 0) {
-          for (const edge of edgeDefs) {
-            const otherExists = await g.V().has(edge.label, 'id', edge.id).hasNext();
-            if (!otherExists) {
-              const allIds = await g
-                .V()
-                .hasLabel(edge.label)
-                .has('sprint_id', env.sprintId)
-                .values('id')
-                .toList();
-              console.error(
-                `[add_node] Edge target ${edge.label} "${edge.id}" not found. Available: ${JSON.stringify(allIds)}`,
-              );
-              return err(
-                `Edge target ${edge.label} "${edge.id}" not found. Available ids: ${JSON.stringify(allIds)}`,
-              );
-            }
-            if (edge.direction === 'from') {
-              // existing node -> new node
-              await g
-                .V()
-                .has(edge.label, 'id', edge.id)
-                .addE(edge.edgeLabel)
-                .to(__.V().has(label, 'id', id))
-                .next();
-            } else {
-              // new node -> existing node
-              await g
-                .V()
-                .has(label, 'id', id)
-                .addE(edge.edgeLabel)
-                .to(__.V().has(edge.label, 'id', edge.id))
-                .next();
-            }
+      // Create optional edges to/from existing nodes
+      if (edgeDefs && edgeDefs.length > 0) {
+        for (const edge of edgeDefs) {
+          const other = await graph.getNode({ label: edge.label, id: edge.id });
+          if (!other) {
+            const available = await graph.listNodes({ sprintId: env.sprintId, label: edge.label });
+            const allIds = available.map((n) => n.id);
+            console.error(
+              `[add_node] Edge target ${edge.label} "${edge.id}" not found. Available: ${JSON.stringify(allIds)}`,
+            );
+            return err(
+              `Edge target ${edge.label} "${edge.id}" not found. Available ids: ${JSON.stringify(allIds)}`,
+            );
+          }
+          if (edge.direction === 'from') {
+            // existing node -> new node
+            await graph.addEdge({
+              scope: edgeScope(edge.edgeLabel),
+              edgeLabel: edge.edgeLabel,
+              from: { label: edge.label, id: edge.id },
+              to: { label, id },
+            });
+          } else {
+            // new node -> existing node
+            await graph.addEdge({
+              scope: edgeScope(edge.edgeLabel),
+              edgeLabel: edge.edgeLabel,
+              from: { label, id },
+              to: { label: edge.label, id: edge.id },
+            });
           }
         }
+      }
 
-        const created = await g.V().has(label, 'id', id).valueMap(true).next();
-        return ok(propsToObj(created.value));
-      });
+      return ok(created);
     } catch (e) {
       return err(e.message);
     }
@@ -663,48 +586,38 @@ Valid edge labels: ${VALID_EDGES.join(', ')}.`,
   },
   async ({ fromLabel, fromId, edgeLabel, toLabel, toId }) => {
     try {
-      return await withGraph(async (g) => {
-        const fromExists = await g.V().has(fromLabel, 'id', fromId).hasNext();
-        if (!fromExists) {
-          const allIds = await g
-            .V()
-            .hasLabel(fromLabel)
-            .has('sprint_id', env.sprintId)
-            .values('id')
-            .toList();
-          console.error(
-            `[add_edge] Source ${fromLabel} "${fromId}" not found. Available: ${JSON.stringify(allIds)}`,
-          );
-          return err(
-            `Source ${fromLabel} "${fromId}" not found. Available ids: ${JSON.stringify(allIds)}`,
-          );
-        }
+      const fromNode = await graph.getNode({ label: fromLabel, id: fromId });
+      if (!fromNode) {
+        const available = await graph.listNodes({ sprintId: env.sprintId, label: fromLabel });
+        const allIds = available.map((n) => n.id);
+        console.error(
+          `[add_edge] Source ${fromLabel} "${fromId}" not found. Available: ${JSON.stringify(allIds)}`,
+        );
+        return err(
+          `Source ${fromLabel} "${fromId}" not found. Available ids: ${JSON.stringify(allIds)}`,
+        );
+      }
 
-        const toExists = await g.V().has(toLabel, 'id', toId).hasNext();
-        if (!toExists) {
-          const allIds = await g
-            .V()
-            .hasLabel(toLabel)
-            .has('sprint_id', env.sprintId)
-            .values('id')
-            .toList();
-          console.error(
-            `[add_edge] Target ${toLabel} "${toId}" not found. Available: ${JSON.stringify(allIds)}`,
-          );
-          return err(
-            `Target ${toLabel} "${toId}" not found. Available ids: ${JSON.stringify(allIds)}`,
-          );
-        }
+      const toNode = await graph.getNode({ label: toLabel, id: toId });
+      if (!toNode) {
+        const available = await graph.listNodes({ sprintId: env.sprintId, label: toLabel });
+        const allIds = available.map((n) => n.id);
+        console.error(
+          `[add_edge] Target ${toLabel} "${toId}" not found. Available: ${JSON.stringify(allIds)}`,
+        );
+        return err(
+          `Target ${toLabel} "${toId}" not found. Available ids: ${JSON.stringify(allIds)}`,
+        );
+      }
 
-        await g
-          .V()
-          .has(fromLabel, 'id', fromId)
-          .addE(edgeLabel)
-          .to(__.V().has(toLabel, 'id', toId))
-          .next();
-
-        return ok({ created: true, from: fromId, edge: edgeLabel, to: toId });
+      await graph.addEdge({
+        scope: edgeScope(edgeLabel),
+        edgeLabel,
+        from: { label: fromLabel, id: fromId },
+        to: { label: toLabel, id: toId },
       });
+
+      return ok({ created: true, from: fromId, edge: edgeLabel, to: toId });
     } catch (e) {
       return err(e.message);
     }
@@ -790,28 +703,29 @@ Each question has predefined options the user can select from. Users can always 
         }),
       );
 
-      // Also create a Question node in Neptune so the Sprint page can display it
+      // Also create a Question node in the graph so the Sprint page can display
+      // it. (The QUESTIONS_TABLE polling lifecycle below is unchanged.)
       try {
-        await withGraph(async (g) => {
-          const __ = gremlin.process.statics;
-          await g
-            .addV('Question')
-            .property(cardinality.single, 'id', questionId)
-            .property(cardinality.single, 'agent', env.projectId ? 'inception' : 'agent')
-            .property(cardinality.single, 'questions', questionsJson)
-            .property(cardinality.single, 'structured_answer', '')
-            .property(cardinality.single, 'sprint_id', env.sprintId)
-            .property(cardinality.single, 'created_at', new Date().toISOString())
-            .next();
-          await g
-            .V()
-            .has('Sprint', 'id', env.sprintId)
-            .addE('CONTAINS')
-            .to(__.V().has('Question', 'id', questionId))
-            .next();
+        await graph.addNode({
+          scope: sprintScope(),
+          label: 'Question',
+          id: questionId,
+          properties: {
+            agent: env.projectId ? 'inception' : 'agent',
+            questions: questionsJson,
+            structured_answer: '',
+            sprint_id: env.sprintId,
+            created_at: new Date().toISOString(),
+          },
+        });
+        await graph.addEdge({
+          scope: sprintScope(),
+          edgeLabel: 'CONTAINS',
+          from: { label: 'Sprint', id: env.sprintId },
+          to: { label: 'Question', id: questionId },
         });
       } catch (e) {
-        console.error('Failed to create Neptune Question node:', e.message);
+        console.error('Failed to create graph Question node:', e.message);
       }
 
       // Poll indefinitely - user can answer at any time
@@ -876,55 +790,39 @@ Use this to determine which tasks can be launched in parallel.`,
   {},
   async () => {
     try {
-      return await withGraph(async (g) => {
-        // Get all tasks in the sprint
-        const tasks = await g
-          .V()
-          .has('Sprint', 'id', env.sprintId)
-          .out('CONTAINS')
-          .hasLabel('Task')
-          .valueMap(true)
-          .toList();
+      // Get all tasks in the sprint (every Task lives in the sprint partition).
+      const tasks = await graph.listNodes({ sprintId: env.sprintId, label: 'Task' });
 
-        // Get all DEPENDS_ON edges between tasks in this sprint
-        const deps = await g
-          .V()
-          .has('Sprint', 'id', env.sprintId)
-          .out('CONTAINS')
-          .hasLabel('Task')
-          .as('t')
-          .out('DEPENDS_ON')
-          .hasLabel('Task')
-          .as('d')
-          .select('t', 'd')
-          .by('id')
-          .toList();
+      // Get all DEPENDS_ON edges between tasks in this sprint. getEdges returns
+      // the canonical forward edges in the sprint scope; DEPENDS_ON is Task->Task
+      // and sprint-scoped, so filtering by label yields the same (from,to) id
+      // pairs the old Task.out('DEPENDS_ON').hasLabel('Task') produced.
+      const edges = await graph.getEdges({ sprintId: env.sprintId });
+      const deps = edges.filter((e) => e.label === 'DEPENDS_ON');
 
-        const taskMap = {};
-        for (const t of tasks) {
-          const obj = propsToObj(t);
-          taskMap[obj.id] = obj;
-        }
+      const taskMap = {};
+      for (const obj of tasks) {
+        taskMap[obj.id] = obj;
+      }
 
-        const depMap = {};
-        for (const d of deps) {
-          const from = d.get('t');
-          const to = d.get('d');
-          if (!depMap[from]) depMap[from] = [];
-          depMap[from].push(to);
-        }
+      const depMap = {};
+      for (const d of deps) {
+        const from = d.source;
+        const to = d.target;
+        if (!depMap[from]) depMap[from] = [];
+        depMap[from].push(to);
+      }
 
-        const unblocked = Object.values(taskMap).filter((t) => {
-          if (t.status !== 'todo') return false;
-          // Skip tasks that already have an agent dispatched (RUNNING) to avoid double-dispatch.
-          // Tasks with COMPLETED/FAILED/orphaned_reset/reset execution status are fine to re-dispatch.
-          if (t.task_execution_status === 'RUNNING') return false;
-          const dependencies = depMap[t.id] || [];
-          return dependencies.every((depId) => taskMap[depId]?.status === 'done');
-        });
-
-        return ok({ unblocked, total: tasks.length, depMap });
+      const unblocked = Object.values(taskMap).filter((t) => {
+        if (t.status !== 'todo') return false;
+        // Skip tasks that already have an agent dispatched (RUNNING) to avoid double-dispatch.
+        // Tasks with COMPLETED/FAILED/orphaned_reset/reset execution status are fine to re-dispatch.
+        if (t.task_execution_status === 'RUNNING') return false;
+        const dependencies = depMap[t.id] || [];
+        return dependencies.every((depId) => taskMap[depId]?.status === 'done');
       });
+
+      return ok({ unblocked, total: tasks.length, depMap });
     } catch (e) {
       return err(e.message);
     }
@@ -948,138 +846,117 @@ Call this before get_unblocked_tasks to self-heal from agent crashes, push failu
     const poolTable = process.env.POOL_TABLE;
     if (!poolTable) return err('POOL_TABLE not configured — cannot check worker pool');
     try {
-      return await withGraph(async (g) => {
-        const STUCK_TIMEOUT_MS = 20 * 60 * 1000; // 20 minutes — if a task has been RUNNING this long with no progress, force-recover
+      const STUCK_TIMEOUT_MS = 20 * 60 * 1000; // 20 minutes — if a task has been RUNNING this long with no progress, force-recover
 
-        // 1. Find all tasks that might be stuck:
-        //    a) status=in_progress (agent started work but may have crashed)
-        //    b) status=todo but task_execution_status=RUNNING (agent was dispatched but crashed before starting)
-        const inProgress = await g
-          .V()
-          .has('Sprint', 'id', env.sprintId)
-          .out('CONTAINS')
-          .hasLabel('Task')
-          .has('status', 'in_progress')
-          .valueMap(true)
-          .toList();
+      // Load every Task in the sprint once, then bucket app-side (the old
+      // per-category Gremlin .has() filters become JS predicates).
+      const allTasks = await graph.listNodes({ sprintId: env.sprintId, label: 'Task' });
 
-        const dispatchedButTodo = await g
-          .V()
-          .has('Sprint', 'id', env.sprintId)
-          .out('CONTAINS')
-          .hasLabel('Task')
-          .has('status', 'todo')
-          .has('task_execution_status', 'RUNNING')
-          .valueMap(true)
-          .toList();
+      // 1. Find all tasks that might be stuck:
+      //    a) status=in_progress (agent started work but may have crashed)
+      //    b) status=todo but task_execution_status=RUNNING (agent was dispatched but crashed before starting)
+      const inProgress = allTasks.filter((t) => t.status === 'in_progress');
+      const dispatchedButTodo = allTasks.filter(
+        (t) => t.status === 'todo' && t.task_execution_status === 'RUNNING',
+      );
+      const candidateTasks = [...inProgress, ...dispatchedButTodo];
 
-        const candidateTasks = [...inProgress, ...dispatchedButTodo].map(propsToObj);
-
-        // 1c. Clean up done tasks that still have task_execution_status="RUNNING"
-        //     (agent set status="done" but didn't clear execution status)
-        const doneButRunning = await g
-          .V()
-          .has('Sprint', 'id', env.sprintId)
-          .out('CONTAINS')
-          .hasLabel('Task')
-          .has('status', 'done')
-          .has('task_execution_status', 'RUNNING')
-          .valueMap(true)
-          .toList();
-        const cleanedUp = [];
-        for (const raw of doneButRunning) {
-          const task = propsToObj(raw);
-          await g
-            .V()
-            .has('Task', 'id', task.id)
-            .property(cardinality.single, 'task_execution_status', 'COMPLETED')
-            .next();
-          cleanedUp.push(task.id);
-          console.error(
-            `[recover_stuck_tasks] Cleaned up done task ${task.id} — set task_execution_status from RUNNING to COMPLETED`,
-          );
-        }
-
-        if (!candidateTasks.length)
-          return ok({
-            recovered: [],
-            cleanedUpDoneTasks: cleanedUp,
-            message: cleanedUp.length
-              ? `No stuck tasks found. Cleaned up ${cleanedUp.length} done task(s) with stale RUNNING execution status.`
-              : 'No stuck tasks found',
-          });
-
-        // 2. Get all busy/assigned workers from the pool
-        const poolScan = await ddb.send(new ScanCommand({ TableName: poolTable }));
-        const activeWorkers = (poolScan.Items || []).filter(
-          (w) => w.status === 'busy' || w.status === 'assigned',
-        );
-        // Map taskId -> worker for detailed checks
-        const activeWorkerByTaskId = {};
-        for (const w of activeWorkers) {
-          if (w.job?.taskId) activeWorkerByTaskId[w.job.taskId] = w;
-        }
-
-        // 3. Reset orphaned tasks (no running worker OR stuck too long)
-        const recovered = [];
-        const stillRunning = [];
-        const now = Date.now();
-        for (const task of candidateTasks) {
-          const worker = activeWorkerByTaskId[task.id];
-          let shouldRecover = false;
-          let reason = '';
-
-          if (!worker) {
-            // No worker found for this task — it's orphaned
-            shouldRecover = true;
-            reason = 'no active worker found';
-          } else {
-            // Worker exists — check if it's been running too long (likely hung)
-            // Prefer task_dispatched_at ISO timestamp, fall back to parsing exec ID
-            let dispatchedAt = task.task_dispatched_at
-              ? new Date(task.task_dispatched_at).getTime()
-              : 0;
-            if (!dispatchedAt) {
-              const execId = task.task_execution_id || '';
-              dispatchedAt = parseInt(execId.split('-')[1], 10) || 0;
-            }
-            const elapsed = dispatchedAt ? now - dispatchedAt : Infinity;
-            if (elapsed > STUCK_TIMEOUT_MS) {
-              shouldRecover = true;
-              reason = `worker stuck for ${Math.round(elapsed / 60000)}m (threshold: ${STUCK_TIMEOUT_MS / 60000}m)`;
-            }
-          }
-
-          if (shouldRecover) {
-            await g
-              .V()
-              .has('Task', 'id', task.id)
-              .property(cardinality.single, 'status', 'todo')
-              .property(cardinality.single, 'task_execution_status', 'orphaned_reset')
-              .next();
-            recovered.push({
-              id: task.id,
-              title: task.title,
-              previousStatus: task.status,
-              newStatus: 'todo',
-              reason,
-            });
-            console.error(
-              `[recover_stuck_tasks] Reset orphaned task ${task.id} ("${task.title}") from ${task.status} (exec_status=${task.task_execution_status}) -> todo (reason: ${reason})`,
-            );
-          } else {
-            stillRunning.push(task.id);
-          }
-        }
-
-        return ok({
-          recovered,
-          cleanedUpDoneTasks: cleanedUp,
-          stillRunning,
-          message: recovered.length
-            ? `Recovered ${recovered.length} stuck task(s). They will appear in get_unblocked_tasks.`
-            : 'All candidate tasks have running agents — no recovery needed.',
+      // 1c. Clean up done tasks that still have task_execution_status="RUNNING"
+      //     (agent set status="done" but didn't clear execution status)
+      const doneButRunning = allTasks.filter(
+        (t) => t.status === 'done' && t.task_execution_status === 'RUNNING',
+      );
+      const cleanedUp = [];
+      for (const task of doneButRunning) {
+        await graph.updateNode({
+          label: 'Task',
+          id: task.id,
+          properties: { task_execution_status: 'COMPLETED' },
         });
+        cleanedUp.push(task.id);
+        console.error(
+          `[recover_stuck_tasks] Cleaned up done task ${task.id} — set task_execution_status from RUNNING to COMPLETED`,
+        );
+      }
+
+      if (!candidateTasks.length)
+        return ok({
+          recovered: [],
+          cleanedUpDoneTasks: cleanedUp,
+          message: cleanedUp.length
+            ? `No stuck tasks found. Cleaned up ${cleanedUp.length} done task(s) with stale RUNNING execution status.`
+            : 'No stuck tasks found',
+        });
+
+      // 2. Get all busy/assigned workers from the pool
+      const poolScan = await ddb.send(new ScanCommand({ TableName: poolTable }));
+      const activeWorkers = (poolScan.Items || []).filter(
+        (w) => w.status === 'busy' || w.status === 'assigned',
+      );
+      // Map taskId -> worker for detailed checks
+      const activeWorkerByTaskId = {};
+      for (const w of activeWorkers) {
+        if (w.job?.taskId) activeWorkerByTaskId[w.job.taskId] = w;
+      }
+
+      // 3. Reset orphaned tasks (no running worker OR stuck too long)
+      const recovered = [];
+      const stillRunning = [];
+      const now = Date.now();
+      for (const task of candidateTasks) {
+        const worker = activeWorkerByTaskId[task.id];
+        let shouldRecover = false;
+        let reason = '';
+
+        if (!worker) {
+          // No worker found for this task — it's orphaned
+          shouldRecover = true;
+          reason = 'no active worker found';
+        } else {
+          // Worker exists — check if it's been running too long (likely hung)
+          // Prefer task_dispatched_at ISO timestamp, fall back to parsing exec ID
+          let dispatchedAt = task.task_dispatched_at
+            ? new Date(task.task_dispatched_at).getTime()
+            : 0;
+          if (!dispatchedAt) {
+            const execId = task.task_execution_id || '';
+            dispatchedAt = parseInt(execId.split('-')[1], 10) || 0;
+          }
+          const elapsed = dispatchedAt ? now - dispatchedAt : Infinity;
+          if (elapsed > STUCK_TIMEOUT_MS) {
+            shouldRecover = true;
+            reason = `worker stuck for ${Math.round(elapsed / 60000)}m (threshold: ${STUCK_TIMEOUT_MS / 60000}m)`;
+          }
+        }
+
+        if (shouldRecover) {
+          await graph.updateNode({
+            label: 'Task',
+            id: task.id,
+            properties: { status: 'todo', task_execution_status: 'orphaned_reset' },
+          });
+          recovered.push({
+            id: task.id,
+            title: task.title,
+            previousStatus: task.status,
+            newStatus: 'todo',
+            reason,
+          });
+          console.error(
+            `[recover_stuck_tasks] Reset orphaned task ${task.id} ("${task.title}") from ${task.status} (exec_status=${task.task_execution_status}) -> todo (reason: ${reason})`,
+          );
+        } else {
+          stillRunning.push(task.id);
+        }
+      }
+
+      return ok({
+        recovered,
+        cleanedUpDoneTasks: cleanedUp,
+        stillRunning,
+        message: recovered.length
+          ? `Recovered ${recovered.length} stuck task(s). They will appear in get_unblocked_tasks.`
+          : 'All candidate tasks have running agents — no recovery needed.',
       });
     } catch (e) {
       return err(e.message);
@@ -1168,33 +1045,26 @@ In multi-repo projects, creates one PR per repository and groups them in a PRGro
     if (env.gitRepos.length > 1) {
       try {
         // Check for existing open PRGroup for this sprint to prevent duplicates on re-runs.
-        // A Neptune read failure here must fail the tool (outer catch) rather than be
+        // A graph read failure here must fail the tool (outer catch) rather than be
         // swallowed: treating "read failed" as "no group" would mint duplicate PRs/groups.
-        const existingGroup = await withGraph(async (g) => {
-          const groups = await g
-            .V()
-            .has('Sprint', 'id', env.sprintId)
-            .out('HAS_PR_GROUP')
-            .hasLabel('PRGroup')
-            .not(__.has('stale', 'true'))
-            .order()
-            .by('created_at', Order.desc)
-            .valueMap(true)
-            .toList();
+        const existingGroup = await (async () => {
+          const groups = (await graph.listNodes({ sprintId: env.sprintId, label: 'PRGroup' }))
+            .filter((g) => g.stale !== 'true')
+            // Most-recent-first; the old query order()'d by created_at desc.
+            .toSorted((a, b) =>
+              String(b.created_at || '').localeCompare(String(a.created_at || '')),
+            );
           if (groups.length === 0) return null;
-          // groups[0] is the most recent non-stale group (toList() order is NOT
-          // guaranteed by the graph engine, so we order() explicitly above).
-          const latestGroup = propsToObj(groups[0]);
-          const linkedPrs = await g
-            .V()
-            .has('PRGroup', 'id', latestGroup.id)
-            .out('GROUPS')
-            .hasLabel('PullRequest')
-            .not(__.has('stale', 'true'))
-            .valueMap(true)
-            .toList();
-          return { group: latestGroup, prs: linkedPrs.map(propsToObj) };
-        });
+          const latestGroup = groups[0];
+          const { nodes: linked } = await graph.getNeighbors({
+            label: 'PRGroup',
+            id: latestGroup.id,
+            direction: 'out',
+            edgeLabel: 'GROUPS',
+          });
+          const linkedPrs = linked.filter((n) => n.label === 'PullRequest' && n.stale !== 'true');
+          return { group: latestGroup, prs: linkedPrs };
+        })();
 
         let reuseGroup = null;
         let reposToProcess = env.gitRepos;
@@ -1226,19 +1096,17 @@ In multi-repo projects, creates one PR per repository and groups them in a PRGro
                 if (ghPr.state !== 'open') {
                   allOpen = false;
                   // Mark as stale
-                  await withGraph(async (g) => {
-                    await g
-                      .V()
-                      .has('PullRequest', 'id', pr.id)
-                      .property(cardinality.single, 'stale', 'true')
-                      .property(cardinality.single, 'stale_at', new Date().toISOString())
-                      .property(
-                        cardinality.single,
-                        'pr_state',
-                        ghPr.merged_at ? 'merged' : 'closed',
-                      )
-                      .next();
-                  }).catch(() => {});
+                  await graph
+                    .updateNode({
+                      label: 'PullRequest',
+                      id: pr.id,
+                      properties: {
+                        stale: 'true',
+                        stale_at: new Date().toISOString(),
+                        pr_state: ghPr.merged_at ? 'merged' : 'closed',
+                      },
+                    })
+                    .catch(() => {});
                 }
               }
             } catch {
@@ -1278,24 +1146,22 @@ In multi-repo projects, creates one PR per repository and groups them in a PRGro
             // Some PRs are stale — supersede the old PRGroup so we don't leave
             // multiple live PRGroups for one sprint (which would double-link the
             // still-open PRs and violate "one PRGroup per logical change").
-            await withGraph(async (g) => {
-              await g
-                .V()
-                .has('PRGroup', 'id', existingGroup.group.id)
-                .property(cardinality.single, 'stale', 'true')
-                .property(cardinality.single, 'stale_at', new Date().toISOString())
-                .next();
-              // Clear the denormalized PR copy on the Sprint vertex so it can't keep
+            await (async () => {
+              await graph.updateNode({
+                label: 'PRGroup',
+                id: existingGroup.group.id,
+                properties: { stale: 'true', stale_at: new Date().toISOString() },
+              });
+              // Clear the denormalized PR copy on the Sprint node so it can't keep
               // pointing at a now-stale/closed PR after the re-run (mirrors the
               // single-repo stale path below). Fresh values are written when the new
               // PRGroup's PRs are persisted further down.
-              await g
-                .V()
-                .has('Sprint', 'id', env.sprintId)
-                .property(cardinality.single, 'pr_url', '')
-                .property(cardinality.single, 'pr_number', '')
-                .next();
-            }).catch(() => {});
+              await graph.updateNode({
+                label: 'Sprint',
+                id: env.sprintId,
+                properties: { pr_url: '', pr_number: '' },
+              });
+            })().catch(() => {});
           }
         }
 
@@ -1350,7 +1216,7 @@ In multi-repo projects, creates one PR per repository and groups them in a PRGro
         // existing one when reconciling a partially-failed earlier run.
         const expectedRepoUrls = env.gitRepos.map((r) => r.url);
         if (prResults.length) {
-          await withGraph(async (g) => {
+          await (async () => {
             const groupId = reuseGroup ? reuseGroup.group.id : `prg-${env.sprintId}-${Date.now()}`;
             const prIds = [];
 
@@ -1363,100 +1229,84 @@ In multi-repo projects, creates one PR per repository and groups them in a PRGro
               const prId = `pr-${env.sprintId}-${pr.repository}-${pr.prNumber}`;
               prIds.push(prId);
 
-              await g
-                .V()
-                .has('PullRequest', 'id', prId)
-                .fold()
-                .coalesce(
-                  __.unfold(),
-                  __.addV('PullRequest')
-                    .property(cardinality.single, 'id', prId)
-                    .property(cardinality.single, 'sprint_id', env.sprintId)
-                    .property(cardinality.single, 'created_at', new Date().toISOString()),
-                )
-                .property(cardinality.single, 'pr_url', pr.prUrl)
-                .property(cardinality.single, 'pr_number', String(pr.prNumber))
-                .property(cardinality.single, 'branch', branch)
-                .property(cardinality.single, 'base_branch', baseBranch || 'main')
-                .property(cardinality.single, 'repository', pr.repository)
-                .property(cardinality.single, 'pr_state', 'open')
-                .next();
+              // Upsert PullRequest node (preserves created_at on re-runs).
+              await upsertNode({
+                label: 'PullRequest',
+                id: prId,
+                creationOnly: { sprint_id: env.sprintId, created_at: new Date().toISOString() },
+                mutable: {
+                  pr_url: pr.prUrl,
+                  pr_number: String(pr.prNumber),
+                  branch,
+                  base_branch: baseBranch || 'main',
+                  repository: pr.repository,
+                  pr_state: 'open',
+                },
+              });
 
-              // Link Sprint --HAS_PR--> PullRequest
-              const edgeExists = await g
-                .V()
-                .has('Sprint', 'id', env.sprintId)
-                .outE('HAS_PR')
-                .inV()
-                .has('PullRequest', 'id', prId)
-                .hasNext();
-              if (!edgeExists) {
-                await g
-                  .V()
-                  .has('Sprint', 'id', env.sprintId)
-                  .addE('HAS_PR')
-                  .to(__.V().has('PullRequest', 'id', prId))
-                  .next();
-              }
+              // Link Sprint --HAS_PR--> PullRequest (addEdge is idempotent on the
+              // edge key, so the old edge-exists guard is unnecessary).
+              await graph.addEdge({
+                scope: sprintScope(),
+                edgeLabel: 'HAS_PR',
+                from: { label: 'Sprint', id: env.sprintId },
+                to: { label: 'PullRequest', id: prId },
+              });
             }
 
             if (!reuseGroup) {
-              await g
-                .addV('PRGroup')
-                .property(cardinality.single, 'id', groupId)
-                .property(cardinality.single, 'title', title || `Construction: ${env.sprintId}`)
-                .property(cardinality.single, 'sprint_id', env.sprintId)
-                .property(cardinality.single, 'created_at', new Date().toISOString())
-                .next();
+              await graph.addNode({
+                scope: sprintScope(),
+                label: 'PRGroup',
+                id: groupId,
+                properties: {
+                  title: title || `Construction: ${env.sprintId}`,
+                  sprint_id: env.sprintId,
+                  created_at: new Date().toISOString(),
+                },
+              });
 
               // Link Sprint --HAS_PR_GROUP--> PRGroup
-              await g
-                .V()
-                .has('Sprint', 'id', env.sprintId)
-                .addE('HAS_PR_GROUP')
-                .to(__.V().has('PRGroup', 'id', groupId))
-                .next();
+              await graph.addEdge({
+                scope: sprintScope(),
+                edgeLabel: 'HAS_PR_GROUP',
+                from: { label: 'Sprint', id: env.sprintId },
+                to: { label: 'PRGroup', id: groupId },
+              });
             }
 
             // Record which repos this group is supposed to cover so an
             // incomplete group is detectable (by operators and by the
             // reconciliation pass above) without re-deriving project config.
-            await g
-              .V()
-              .has('PRGroup', 'id', groupId)
-              .property(cardinality.single, 'expected_repos', JSON.stringify(expectedRepoUrls))
-              .next();
+            await graph.updateNode({
+              label: 'PRGroup',
+              id: groupId,
+              properties: { expected_repos: JSON.stringify(expectedRepoUrls) },
+            });
 
-            // Link PRGroup --GROUPS--> each PullRequest (guarded: reconciling
-            // re-runs may upsert PRs that are already linked)
+            // Link PRGroup --GROUPS--> each PullRequest (addEdge is idempotent, so
+            // reconciling re-runs that re-link existing PRs are harmless).
             for (const prId of prIds) {
-              const grouped = await g
-                .V()
-                .has('PRGroup', 'id', groupId)
-                .outE('GROUPS')
-                .inV()
-                .has('PullRequest', 'id', prId)
-                .hasNext();
-              if (!grouped) {
-                await g
-                  .V()
-                  .has('PRGroup', 'id', groupId)
-                  .addE('GROUPS')
-                  .to(__.V().has('PullRequest', 'id', prId))
-                  .next();
-              }
+              await graph.addEdge({
+                scope: sprintScope(),
+                edgeLabel: 'GROUPS',
+                from: { label: 'PRGroup', id: groupId },
+                to: { label: 'PullRequest', id: prId },
+              });
             }
 
-            // Store first PR on Sprint vertex for backward compat (UI
+            // Store first PR on Sprint node for backward compat (UI
             // quick-access). When reconciling, the existing group's first PR
             // is already denormalized there — don't overwrite it.
             if (!reuseGroup || keptPrs.length === 0) {
-              await g
-                .V()
-                .has('Sprint', 'id', env.sprintId)
-                .property(cardinality.single, 'pr_url', prResults[0].prUrl)
-                .property(cardinality.single, 'pr_number', String(prResults[0].prNumber))
-                .next();
+              await graph.updateNode({
+                label: 'Sprint',
+                id: env.sprintId,
+                properties: {
+                  pr_url: prResults[0].prUrl,
+                  pr_number: String(prResults[0].prNumber),
+                },
+              });
             }
 
             console.error(
@@ -1464,7 +1314,7 @@ In multi-repo projects, creates one PR per repository and groups them in a PRGro
                 reuseGroup ? ' (reconciled into existing group)' : ''
               }`,
             );
-          });
+          })();
         }
 
         const allPullRequests = [
@@ -1503,24 +1353,20 @@ In multi-repo projects, creates one PR per repository and groups them in a PRGro
 
     // --- Single-repo path (original behavior) ---
     try {
-      // Check Neptune first — if an open PR node already exists for this sprint+branch, return it immediately
+      // Check the graph first — if an open PR node already exists for this sprint+branch, return it immediately
       // This prevents duplicate PR creation on construction re-runs
-      const existingPr = await withGraph(async (g) => {
-        const prNodes = await g
-          .V()
-          .has('Sprint', 'id', env.sprintId)
-          .out('HAS_PR')
-          .has('PullRequest', 'branch', branch)
-          .not(__.has('stale', 'true'))
-          .valueMap(true)
-          .toList();
-        if (prNodes.length > 0) {
-          const node = prNodes[0];
-          const get = (k) => (node?.get ? node.get(k)?.[0] : node?.[k]?.[0]);
-          return { prUrl: get('pr_url'), prNumber: get('pr_number') };
-        }
-        return null;
-      }).catch(() => null);
+      const existingPr = await (async () => {
+        const { nodes } = await graph.getNeighbors({
+          label: 'Sprint',
+          id: env.sprintId,
+          direction: 'out',
+          edgeLabel: 'HAS_PR',
+        });
+        const prNode = nodes.find(
+          (n) => n.label === 'PullRequest' && n.branch === branch && n.stale !== 'true',
+        );
+        return prNode ? { prUrl: prNode.pr_url, prNumber: prNode.pr_number } : null;
+      })().catch(() => null);
 
       if (existingPr?.prUrl) {
         console.error(`[trigger_pr_creation] PR already exists in graph: ${existingPr.prUrl}`);
@@ -1547,24 +1393,25 @@ In multi-repo projects, creates one PR per repository and groups them in a PRGro
                 `[trigger_pr_creation] Existing PR #${existingPr.prNumber} is ${prState} — marking stale and creating a new one`,
               );
 
-              // Mark the existing PullRequest node as stale in Neptune
+              // Mark the existing PullRequest node as stale in the graph
               const prId = `pr-${env.sprintId}-${existingPr.prNumber}`;
-              await withGraph(async (g) => {
-                await g
-                  .V()
-                  .has('PullRequest', 'id', prId)
-                  .property(cardinality.single, 'stale', 'true')
-                  .property(cardinality.single, 'stale_at', new Date().toISOString())
-                  .property(cardinality.single, 'pr_state', prState)
-                  .next();
-                // Also clear pr_url/pr_number from the Sprint vertex so a fresh PR can be stored
-                await g
-                  .V()
-                  .has('Sprint', 'id', env.sprintId)
-                  .property(cardinality.single, 'pr_url', '')
-                  .property(cardinality.single, 'pr_number', '')
-                  .next();
-              }).catch((e) =>
+              await (async () => {
+                await graph.updateNode({
+                  label: 'PullRequest',
+                  id: prId,
+                  properties: {
+                    stale: 'true',
+                    stale_at: new Date().toISOString(),
+                    pr_state: prState,
+                  },
+                });
+                // Also clear pr_url/pr_number from the Sprint node so a fresh PR can be stored
+                await graph.updateNode({
+                  label: 'Sprint',
+                  id: env.sprintId,
+                  properties: { pr_url: '', pr_number: '' },
+                });
+              })().catch((e) =>
                 console.error('[trigger_pr_creation] Failed to mark PR as stale:', e.message),
               );
             } else {
@@ -1609,58 +1456,41 @@ In multi-repo projects, creates one PR per repository and groups them in a PRGro
         );
       }
 
-      // Persist PR data to Neptune: upsert a PullRequest node and link to Sprint
+      // Persist PR data to the graph: upsert a PullRequest node and link to Sprint
       if (resp.prUrl && resp.prNumber) {
         try {
-          await withGraph(async (g) => {
-            const prId = `pr-${env.sprintId}-${resp.prNumber}`;
+          const prId = `pr-${env.sprintId}-${resp.prNumber}`;
 
-            // Upsert PullRequest node (coalesce handles both new and existing)
-            await g
-              .V()
-              .has('PullRequest', 'id', prId)
-              .fold()
-              .coalesce(
-                __.unfold(),
-                __.addV('PullRequest')
-                  .property(cardinality.single, 'id', prId)
-                  .property(cardinality.single, 'sprint_id', env.sprintId)
-                  .property(cardinality.single, 'created_at', new Date().toISOString()),
-              )
-              .property(cardinality.single, 'pr_url', resp.prUrl)
-              .property(cardinality.single, 'pr_number', String(resp.prNumber))
-              .property(cardinality.single, 'branch', branch)
-              .property(cardinality.single, 'base_branch', baseBranch || 'main')
-              .property(cardinality.single, 'pr_state', 'open')
-              .next();
-
-            // Link Sprint --HAS_PR--> PullRequest (only if edge doesn't already exist)
-            const edgeExists = await g
-              .V()
-              .has('Sprint', 'id', env.sprintId)
-              .outE('HAS_PR')
-              .inV()
-              .has('PullRequest', 'id', prId)
-              .hasNext();
-            if (!edgeExists) {
-              await g
-                .V()
-                .has('Sprint', 'id', env.sprintId)
-                .addE('HAS_PR')
-                .to(__.V().has('PullRequest', 'id', prId))
-                .next();
-            }
-
-            // Also store pr_url and pr_number on the Sprint vertex for quick access
-            await g
-              .V()
-              .has('Sprint', 'id', env.sprintId)
-              .property(cardinality.single, 'pr_url', resp.prUrl)
-              .property(cardinality.single, 'pr_number', String(resp.prNumber))
-              .next();
-
-            console.error(`[trigger_pr_creation] PR saved to graph: ${prId} -> ${resp.prUrl}`);
+          // Upsert PullRequest node (preserves created_at on re-runs).
+          await upsertNode({
+            label: 'PullRequest',
+            id: prId,
+            creationOnly: { sprint_id: env.sprintId, created_at: new Date().toISOString() },
+            mutable: {
+              pr_url: resp.prUrl,
+              pr_number: String(resp.prNumber),
+              branch,
+              base_branch: baseBranch || 'main',
+              pr_state: 'open',
+            },
           });
+
+          // Link Sprint --HAS_PR--> PullRequest (addEdge is idempotent on the edge key).
+          await graph.addEdge({
+            scope: sprintScope(),
+            edgeLabel: 'HAS_PR',
+            from: { label: 'Sprint', id: env.sprintId },
+            to: { label: 'PullRequest', id: prId },
+          });
+
+          // Also store pr_url and pr_number on the Sprint node for quick access
+          await graph.updateNode({
+            label: 'Sprint',
+            id: env.sprintId,
+            properties: { pr_url: resp.prUrl, pr_number: String(resp.prNumber) },
+          });
+
+          console.error(`[trigger_pr_creation] PR saved to graph: ${prId} -> ${resp.prUrl}`);
         } catch (graphErr) {
           console.error('[trigger_pr_creation] Failed to save PR to graph:', graphErr.message);
         }
@@ -1705,37 +1535,25 @@ If repository is omitted, posts to the primary PR (stored on the Sprint vertex).
 
       if (repository) {
         // Multi-repo: look up the PR number from the PullRequest node for this specific repo
-        const prData = await withGraph(async (g) => {
-          const prNodes = await g
-            .V()
-            .has('Sprint', 'id', env.sprintId)
-            .out('HAS_PR')
-            .has('PullRequest', 'repository', repository)
-            .not(__.has('stale', 'true'))
-            .valueMap(true)
-            .toList();
-          if (prNodes.length > 0) {
-            const node = prNodes[0];
-            const get = (k) => (node?.get ? node.get(k)?.[0] : null);
-            return { prNumber: get('pr_number'), prUrl: get('pr_url') };
-          }
-          return null;
+        const { nodes } = await graph.getNeighbors({
+          label: 'Sprint',
+          id: env.sprintId,
+          direction: 'out',
+          edgeLabel: 'HAS_PR',
         });
-        if (!prData?.prNumber)
+        const prNode = nodes.find(
+          (n) => n.label === 'PullRequest' && n.repository === repository && n.stale !== 'true',
+        );
+        if (!prNode?.pr_number)
           return err(`No open PR found for repository "${repository}" in this sprint`);
-        prNumber = prData.prNumber;
+        prNumber = prNode.pr_number;
       } else {
-        // Single-repo: look up from Sprint vertex (backward compat)
+        // Single-repo: look up from Sprint node (backward compat)
         if (!env.gitRepo) return err('GIT_REPO not available — cannot post PR comment');
-        const sprintData = await withGraph(async (g) => {
-          const result = await g.V().has('Sprint', 'id', env.sprintId).valueMap().next();
-          const v = result.value;
-          if (!v?.get) return null;
-          return { prNumber: v.get('pr_number')?.[0] || null };
-        });
-        if (!sprintData?.prNumber)
+        const sprintNode = await graph.getNode({ label: 'Sprint', id: env.sprintId });
+        if (!sprintNode?.pr_number)
           return err('No PR found for this sprint — create a PR before posting a comment');
-        prNumber = sprintData.prNumber;
+        prNumber = sprintNode.pr_number;
       }
 
       const { owner, repo } = parseOwnerRepo(targetRepo);
@@ -1778,14 +1596,10 @@ Use this to understand reviewer feedback before making modifications.`,
     if (!env.gitToken) return err('GIT_TOKEN not available — cannot read PR comments');
     if (!env.gitRepo) return err('GIT_REPO not available — cannot read PR comments');
     try {
-      const sprintData = await withGraph(async (g) => {
-        const result = await g.V().has('Sprint', 'id', env.sprintId).valueMap().next();
-        const v = result.value;
-        if (!v?.get) return null;
-        return { prNumber: v.get('pr_number')?.[0] || null };
-      });
+      const sprintNode = await graph.getNode({ label: 'Sprint', id: env.sprintId });
+      const prNumber = sprintNode?.pr_number || null;
 
-      if (!sprintData?.prNumber) return err('No PR found for this sprint');
+      if (!prNumber) return err('No PR found for this sprint');
 
       const { owner, repo } = parseOwnerRepo(env.gitRepo);
       const headers = {
@@ -1794,14 +1608,12 @@ Use this to understand reviewer feedback before making modifications.`,
       };
 
       const [reviewRes, issueRes] = await Promise.all([
-        fetch(
-          `https://api.github.com/repos/${owner}/${repo}/pulls/${sprintData.prNumber}/comments`,
-          { headers },
-        ),
-        fetch(
-          `https://api.github.com/repos/${owner}/${repo}/issues/${sprintData.prNumber}/comments`,
-          { headers },
-        ),
+        fetch(`https://api.github.com/repos/${owner}/${repo}/pulls/${prNumber}/comments`, {
+          headers,
+        }),
+        fetch(`https://api.github.com/repos/${owner}/${repo}/issues/${prNumber}/comments`, {
+          headers,
+        }),
       ]);
 
       if (!reviewRes.ok || !issueRes.ok)
@@ -1827,10 +1639,8 @@ Use this to understand reviewer feedback before making modifications.`,
         ...(Array.isArray(issueComments) ? issueComments.map((c) => mapComment(c, 'general')) : []),
       ].sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
 
-      console.error(
-        `[get_pr_comments] Fetched ${comments.length} comments from PR #${sprintData.prNumber}`,
-      );
-      return ok({ prNumber: sprintData.prNumber, comments });
+      console.error(`[get_pr_comments] Fetched ${comments.length} comments from PR #${prNumber}`);
+      return ok({ prNumber, comments });
     } catch (e) {
       return err(`Failed to get PR comments: ${e.message}`);
     }
@@ -1849,108 +1659,71 @@ Results are ordered by creation date (newest first). Use this at sprint start to
   {},
   async () => {
     try {
-      return await withGraph(async (g) => {
-        // Get all sprints for this project except the current one
-        const sprints = await g
-          .V()
-          .has('Project', 'id', env.projectId)
-          .out('HAS_SPRINT')
-          .has('id', P.neq(env.sprintId))
-          .order()
-          .by('created_at', Order.desc)
-          .valueMap(true)
-          .toList();
+      // Get all sprints for this project except the current one, newest first.
+      const sprints = await previousSprints();
 
-        if (!sprints.length)
-          return ok({ sprints: [], message: 'No previous sprints found for this project.' });
+      if (!sprints.length)
+        return ok({ sprints: [], message: 'No previous sprints found for this project.' });
 
-        const summaries = [];
-        for (const s of sprints) {
-          const sprint = propsToObj(s);
-
-          // Get artifact counts by label
-          const contained = await g
-            .V()
-            .has('Sprint', 'id', sprint.id)
-            .out('CONTAINS')
-            .groupCount()
-            .by(T_label)
-            .next();
-          const counts = {};
-          if (contained.value) {
-            contained.value.forEach((count, label) => {
-              counts[label] = count;
-            });
-          }
-
-          // Get all GeneralInfo nodes (full content — these are design decisions and RE findings)
-          const generalInfoNodes = await g
-            .V()
-            .has('Sprint', 'id', sprint.id)
-            .out('CONTAINS')
-            .hasLabel('GeneralInfo')
-            .valueMap(true)
-            .toList();
-
-          // Get all Requirement nodes
-          const requirementNodes = await g
-            .V()
-            .has('Sprint', 'id', sprint.id)
-            .out('CONTAINS')
-            .hasLabel('Requirement')
-            .valueMap(true)
-            .toList();
-
-          // Get task completion metrics
-          const tasks = await g
-            .V()
-            .has('Sprint', 'id', sprint.id)
-            .out('CONTAINS')
-            .hasLabel('Task')
-            .values('status')
-            .toList();
-          const tasksDone = tasks.filter((s) => s === 'done').length;
-
-          // Get review status
-          const reviews = await g
-            .V()
-            .has('Sprint', 'id', sprint.id)
-            .out('HAS_REVIEW')
-            .valueMap(true)
-            .toList();
-
-          summaries.push({
-            sprintId: sprint.id,
-            name: sprint.name || '',
-            description: sprint.description || '',
-            phase: sprint.phase || 'INCEPTION',
-            createdAt: sprint.created_at || sprint.createdAt || '',
-            artifactCounts: counts,
-            metrics: {
-              totalTasks: tasks.length,
-              tasksDone,
-              reviewStatus: reviews.length > 0 ? propsToObj(reviews[0]).status || 'NONE' : 'NONE',
-            },
-            generalInfo: generalInfoNodes.map((n) => {
-              const obj = propsToObj(n);
-              return { id: obj.id, type: obj.type, title: obj.title, content: obj.content };
-            }),
-            requirements: requirementNodes.map((n) => {
-              const obj = propsToObj(n);
-              return {
-                id: obj.id,
-                title: obj.title,
-                description: obj.description,
-                acceptance_criteria: obj.acceptance_criteria,
-                category: obj.category,
-                priority: obj.priority,
-              };
-            }),
-          });
+      const summaries = [];
+      for (const sprint of sprints) {
+        // Get artifact counts by label. The old query counted only CONTAINS
+        // children grouped by label, so count exactly those labels.
+        const counts = {};
+        for (const childLabel of CONTAINS_CHILD_LABELS) {
+          const nodes = await graph.listNodes({ sprintId: sprint.id, label: childLabel });
+          if (nodes.length) counts[childLabel] = nodes.length;
         }
 
-        return ok({ sprints: summaries });
-      });
+        // Get all GeneralInfo nodes (full content — these are design decisions and RE findings)
+        const generalInfoNodes = await graph.listNodes({
+          sprintId: sprint.id,
+          label: 'GeneralInfo',
+        });
+
+        // Get all Requirement nodes
+        const requirementNodes = await graph.listNodes({
+          sprintId: sprint.id,
+          label: 'Requirement',
+        });
+
+        // Get task completion metrics
+        const taskNodes = await graph.listNodes({ sprintId: sprint.id, label: 'Task' });
+        const tasksDone = taskNodes.filter((t) => t.status === 'done').length;
+
+        // Get review status
+        const reviews = await graph.listNodes({ sprintId: sprint.id, label: 'Review' });
+
+        summaries.push({
+          sprintId: sprint.id,
+          name: sprint.name || '',
+          description: sprint.description || '',
+          phase: sprint.phase || 'INCEPTION',
+          createdAt: sprint.created_at || sprint.createdAt || '',
+          artifactCounts: counts,
+          metrics: {
+            totalTasks: taskNodes.length,
+            tasksDone,
+            reviewStatus: reviews.length > 0 ? reviews[0].status || 'NONE' : 'NONE',
+          },
+          generalInfo: generalInfoNodes.map((obj) => ({
+            id: obj.id,
+            type: obj.type,
+            title: obj.title,
+            content: obj.content,
+          })),
+          requirements: requirementNodes.map((obj) => ({
+            id: obj.id,
+            title: obj.title,
+            description: obj.description,
+            acceptance_criteria: obj.acceptance_criteria,
+            category: obj.category,
+            priority: obj.priority,
+          })),
+        });
+      }
+
+      return ok({ sprints: summaries });
     } catch (e) {
       return err(e.message);
     }
@@ -1968,60 +1741,23 @@ The sprint must belong to the current project.`,
   },
   async ({ sprintId }) => {
     try {
-      return await withGraph(async (g) => {
-        // Validate the sprint belongs to this project
-        const belongsToProject = await g
-          .V()
-          .has('Project', 'id', env.projectId)
-          .out('HAS_SPRINT')
-          .has('Sprint', 'id', sprintId)
-          .hasNext();
-        if (!belongsToProject)
-          return err(`Sprint "${sprintId}" not found in project "${env.projectId}"`);
-
-        const vertices = await g
-          .V()
-          .has('Sprint', 'id', sprintId)
-          .union(__.out('CONTAINS'), __.out('HAS_REVIEW'), __.out('HAS_PR'), __.out('HAS_PR_GROUP'))
-          .project('id', 'label', 'props')
-          .by('id')
-          .by(T_label)
-          .by(__.valueMap())
-          .toList();
-
-        const nodeIds = vertices.map((v) => v.get('id'));
-        if (!nodeIds.length) return ok({ sprintId, nodes: [], edges: [] });
-
-        const edges = await g
-          .V()
-          .has('Sprint', 'id', sprintId)
-          .union(__.out('CONTAINS'), __.out('HAS_REVIEW'), __.out('HAS_PR'), __.out('HAS_PR_GROUP'))
-          .bothE()
-          .where(__.otherV().has('id', P.within(...nodeIds)))
-          .project('source', 'target', 'label')
-          .by(__.outV().values('id'))
-          .by(__.inV().values('id'))
-          .by(T_label)
-          .dedup()
-          .toList();
-
-        const nodes = vertices.map((v) => ({
-          id: v.get('id'),
-          label: v.get('label'),
-          ...propsToObj(v.get('props')),
-        }));
-        const edgeList = edges
-          .filter(
-            (e) => !['CONTAINS', 'HAS_REVIEW', 'HAS_PR', 'HAS_PR_GROUP'].includes(e.get('label')),
-          )
-          .map((e) => ({
-            source: e.get('source'),
-            target: e.get('target'),
-            label: e.get('label'),
-          }));
-
-        return ok({ sprintId, nodes, edges: edgeList });
+      // Validate the sprint belongs to this project (reachable from the Project
+      // via HAS_SPRINT), mirroring the old membership guard.
+      const { nodes: projectSprints } = await graph.getNeighbors({
+        label: 'Project',
+        id: env.projectId,
+        direction: 'out',
+        edgeLabel: 'HAS_SPRINT',
       });
+      const belongsToProject = projectSprints.some(
+        (n) => n.label === 'Sprint' && n.id === sprintId,
+      );
+      if (!belongsToProject)
+        return err(`Sprint "${sprintId}" not found in project "${env.projectId}"`);
+
+      // Same projection as get_sprint_graph, for the requested sprint.
+      const { nodes, edges } = buildSprintGraph(await graph.getSprintGraph({ sprintId }));
+      return ok({ sprintId, nodes, edges });
     } catch (e) {
       return err(e.message);
     }
@@ -2038,169 +1774,143 @@ Returns a summary of what was carried forward. Call this once at sprint start du
   {},
   async () => {
     try {
-      return await withGraph(async (g) => {
-        // Find the most recent previous sprint (by created_at, excluding current)
-        const prevSprints = await g
-          .V()
-          .has('Project', 'id', env.projectId)
-          .out('HAS_SPRINT')
-          .has('id', P.neq(env.sprintId))
-          .order()
-          .by('created_at', Order.desc)
-          .limit(1)
-          .valueMap(true)
-          .toList();
+      // Find the most recent previous sprint (by created_at, excluding current)
+      const prevSprintsList = await previousSprints();
 
-        if (!prevSprints.length) {
-          return ok({
-            carried: false,
-            message: 'No previous sprints found. Nothing to carry forward.',
-          });
-        }
-
-        const prevSprint = propsToObj(prevSprints[0]);
-
-        // Check if carry-forward was already done for this sprint
-        const existingCarried = await g
-          .V()
-          .has('Sprint', 'id', env.sprintId)
-          .out('CONTAINS')
-          .hasLabel('GeneralInfo')
-          .has('carried_from_sprint', prevSprint.id)
-          .count()
-          .next();
-        if (existingCarried.value > 0) {
-          return ok({
-            carried: false,
-            message: `Knowledge from sprint "${prevSprint.name || prevSprint.id}" was already carried forward (${existingCarried.value} artifacts exist).`,
-          });
-        }
-
-        // Get all GeneralInfo nodes from the previous sprint
-        const generalInfoNodes = await g
-          .V()
-          .has('Sprint', 'id', prevSprint.id)
-          .out('CONTAINS')
-          .hasLabel('GeneralInfo')
-          .valueMap(true)
-          .toList();
-
-        // Get all Requirement nodes from the previous sprint
-        const requirementNodes = await g
-          .V()
-          .has('Sprint', 'id', prevSprint.id)
-          .out('CONTAINS')
-          .hasLabel('Requirement')
-          .valueMap(true)
-          .toList();
-
-        const carriedGeneralInfo = [];
-        const carriedRequirements = [];
-
-        // Carry forward GeneralInfo nodes
-        for (const node of generalInfoNodes) {
-          const orig = propsToObj(node);
-          const newId = `cf-${orig.id}`;
-
-          // Create new node in current sprint
-          let addQ = g
-            .addV('GeneralInfo')
-            .property(cardinality.single, 'id', newId)
-            .property(cardinality.single, 'sprint_id', env.sprintId)
-            .property(cardinality.single, 'carried_from_sprint', prevSprint.id)
-            .property(cardinality.single, 'carried_from_id', orig.id)
-            .property(cardinality.single, 'createdAt', new Date().toISOString());
-
-          // Copy relevant properties
-          for (const prop of ['type', 'title', 'content']) {
-            if (orig[prop]) addQ = addQ.property(cardinality.single, prop, orig[prop]);
-          }
-          await addQ.next();
-
-          // Link to current sprint via CONTAINS
-          await g
-            .V()
-            .has('Sprint', 'id', env.sprintId)
-            .addE('CONTAINS')
-            .to(__.V().has('GeneralInfo', 'id', newId))
-            .next();
-
-          // Link back to original via CARRIED_FROM
-          await g
-            .V()
-            .has('GeneralInfo', 'id', newId)
-            .addE('CARRIED_FROM')
-            .to(__.V().has('GeneralInfo', 'id', orig.id))
-            .next();
-
-          carriedGeneralInfo.push({
-            id: newId,
-            originalId: orig.id,
-            title: orig.title,
-            type: orig.type,
-          });
-        }
-
-        // Carry forward Requirement nodes
-        for (const node of requirementNodes) {
-          const orig = propsToObj(node);
-          const newId = `cf-${orig.id}`;
-
-          let addQ = g
-            .addV('Requirement')
-            .property(cardinality.single, 'id', newId)
-            .property(cardinality.single, 'sprint_id', env.sprintId)
-            .property(cardinality.single, 'carried_from_sprint', prevSprint.id)
-            .property(cardinality.single, 'carried_from_id', orig.id)
-            .property(cardinality.single, 'createdAt', new Date().toISOString());
-
-          // Copy relevant properties
-          for (const prop of [
-            'title',
-            'description',
-            'acceptance_criteria',
-            'category',
-            'priority',
-          ]) {
-            if (orig[prop]) addQ = addQ.property(cardinality.single, prop, orig[prop]);
-          }
-          await addQ.next();
-
-          // Link to current sprint via CONTAINS
-          await g
-            .V()
-            .has('Sprint', 'id', env.sprintId)
-            .addE('CONTAINS')
-            .to(__.V().has('Requirement', 'id', newId))
-            .next();
-
-          // Link back to original via CARRIED_FROM
-          await g
-            .V()
-            .has('Requirement', 'id', newId)
-            .addE('CARRIED_FROM')
-            .to(__.V().has('Requirement', 'id', orig.id))
-            .next();
-
-          carriedRequirements.push({
-            id: newId,
-            originalId: orig.id,
-            title: orig.title,
-            category: orig.category,
-          });
-        }
-
+      if (!prevSprintsList.length) {
         return ok({
-          carried: true,
-          fromSprint: { id: prevSprint.id, name: prevSprint.name || '' },
-          summary: {
-            generalInfoCount: carriedGeneralInfo.length,
-            requirementCount: carriedRequirements.length,
-            totalCarried: carriedGeneralInfo.length + carriedRequirements.length,
-          },
-          generalInfo: carriedGeneralInfo,
-          requirements: carriedRequirements,
+          carried: false,
+          message: 'No previous sprints found. Nothing to carry forward.',
         });
+      }
+
+      const prevSprint = prevSprintsList[0];
+
+      // Check if carry-forward was already done for this sprint
+      const currentGeneralInfo = await graph.listNodes({
+        sprintId: env.sprintId,
+        label: 'GeneralInfo',
+      });
+      const alreadyCarried = currentGeneralInfo.filter(
+        (n) => n.carried_from_sprint === prevSprint.id,
+      );
+      if (alreadyCarried.length > 0) {
+        return ok({
+          carried: false,
+          message: `Knowledge from sprint "${prevSprint.name || prevSprint.id}" was already carried forward (${alreadyCarried.length} artifacts exist).`,
+        });
+      }
+
+      // Get all GeneralInfo nodes from the previous sprint
+      const generalInfoNodes = await graph.listNodes({
+        sprintId: prevSprint.id,
+        label: 'GeneralInfo',
+      });
+
+      // Get all Requirement nodes from the previous sprint
+      const requirementNodes = await graph.listNodes({
+        sprintId: prevSprint.id,
+        label: 'Requirement',
+      });
+
+      const carriedGeneralInfo = [];
+      const carriedRequirements = [];
+
+      // Carry forward GeneralInfo nodes
+      for (const orig of generalInfoNodes) {
+        const newId = `cf-${orig.id}`;
+
+        // Create new node in current sprint, copying the relevant properties.
+        const properties = {
+          sprint_id: env.sprintId,
+          carried_from_sprint: prevSprint.id,
+          carried_from_id: orig.id,
+          createdAt: new Date().toISOString(),
+        };
+        for (const prop of ['type', 'title', 'content']) {
+          if (orig[prop]) properties[prop] = orig[prop];
+        }
+        await graph.addNode({ scope: sprintScope(), label: 'GeneralInfo', id: newId, properties });
+
+        // Link to current sprint via CONTAINS (sprint-scoped)
+        await graph.addEdge({
+          scope: sprintScope(),
+          edgeLabel: 'CONTAINS',
+          from: { label: 'Sprint', id: env.sprintId },
+          to: { label: 'GeneralInfo', id: newId },
+        });
+
+        // Link back to original via CARRIED_FROM (project-scoped cross-sprint lineage)
+        await graph.addEdge({
+          scope: projectScope(),
+          edgeLabel: 'CARRIED_FROM',
+          from: { label: 'GeneralInfo', id: newId },
+          to: { label: 'GeneralInfo', id: orig.id },
+        });
+
+        carriedGeneralInfo.push({
+          id: newId,
+          originalId: orig.id,
+          title: orig.title,
+          type: orig.type,
+        });
+      }
+
+      // Carry forward Requirement nodes
+      for (const orig of requirementNodes) {
+        const newId = `cf-${orig.id}`;
+
+        const properties = {
+          sprint_id: env.sprintId,
+          carried_from_sprint: prevSprint.id,
+          carried_from_id: orig.id,
+          createdAt: new Date().toISOString(),
+        };
+        for (const prop of [
+          'title',
+          'description',
+          'acceptance_criteria',
+          'category',
+          'priority',
+        ]) {
+          if (orig[prop]) properties[prop] = orig[prop];
+        }
+        await graph.addNode({ scope: sprintScope(), label: 'Requirement', id: newId, properties });
+
+        // Link to current sprint via CONTAINS (sprint-scoped)
+        await graph.addEdge({
+          scope: sprintScope(),
+          edgeLabel: 'CONTAINS',
+          from: { label: 'Sprint', id: env.sprintId },
+          to: { label: 'Requirement', id: newId },
+        });
+
+        // Link back to original via CARRIED_FROM (project-scoped cross-sprint lineage)
+        await graph.addEdge({
+          scope: projectScope(),
+          edgeLabel: 'CARRIED_FROM',
+          from: { label: 'Requirement', id: newId },
+          to: { label: 'Requirement', id: orig.id },
+        });
+
+        carriedRequirements.push({
+          id: newId,
+          originalId: orig.id,
+          title: orig.title,
+          category: orig.category,
+        });
+      }
+
+      return ok({
+        carried: true,
+        fromSprint: { id: prevSprint.id, name: prevSprint.name || '' },
+        summary: {
+          generalInfoCount: carriedGeneralInfo.length,
+          requirementCount: carriedRequirements.length,
+          totalCarried: carriedGeneralInfo.length + carriedRequirements.length,
+        },
+        generalInfo: carriedGeneralInfo,
+        requirements: carriedRequirements,
       });
     } catch (e) {
       return err(e.message);

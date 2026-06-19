@@ -1,36 +1,14 @@
-import gremlin from 'gremlin';
 import { randomUUID } from 'node:crypto';
-import { create } from 'neptune-lambda-client';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import { buildResponse } from '../shared/response.js';
+import { getNode, listNodes, addNode, updateNode, addEdge } from '../shared/graph-ddb.js';
 
-const { cardinality } = gremlin.process;
+// Multi-tenant partitioning (the Gremlin PartitionStrategy / GREMLIN_PARTITION)
+// is deferred — the DynamoDB graph store does not replicate it. See the graph
+// migration open-decisions doc (D7).
 
 const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({}));
-
-// Tests point GREMLIN_PROTOCOL at a plain ws:// gremlin-server (no IAM); Neptune
-// in production is wss:// + SigV4. Tying useIam to the protocol keeps the test
-// seam to a single env var that globalSetup already sets.
-const protocol = process.env.GREMLIN_PROTOCOL ?? 'wss';
-
-// Created once per container and reused across warm invocations: the client
-// connects lazily, reconnects on socket drop, and retries transient Neptune
-// errors. Closing per request would defeat all of that.
-const { query, close } = create(process.env.NEPTUNE_ENDPOINT, process.env.GREMLIN_PORT ?? '8182', {
-  useIam: protocol === 'wss',
-  protocol,
-  partition: process.env.GREMLIN_PARTITION
-    ? {
-        partitionKey: '_partition',
-        writePartition: process.env.GREMLIN_PARTITION,
-        readPartitions: [process.env.GREMLIN_PARTITION],
-      }
-    : undefined,
-});
-
-// Exported for test teardown only — production reuses the connection.
-export { close };
 
 // Responder identity comes from the Cognito User Pools authorizer so it is
 // authoritative — clients cannot spoof who answered a question.
@@ -41,10 +19,10 @@ const getResponder = (event) => {
   return { sub, displayName };
 };
 
-const mapQuestion = (v) => {
-  const questionsRaw = v.get('questions')?.[0] || '[]';
-  const structuredAnswerRaw = v.get('structured_answer')?.[0] || '';
-  const draftAnswerRaw = v.get('draft_answer')?.[0] || '';
+const mapQuestion = (n) => {
+  const questionsRaw = n.questions || '[]';
+  const structuredAnswerRaw = n.structured_answer || '';
+  const draftAnswerRaw = n.draft_answer || '';
 
   let questions;
   try {
@@ -68,16 +46,16 @@ const mapQuestion = (v) => {
   }
 
   return {
-    id: v.get('id')?.[0] || '',
-    agent: v.get('agent')?.[0] || '',
+    id: n.id || '',
+    agent: n.agent || '',
     questions,
     structuredAnswer,
     draftAnswer,
-    sprintId: v.get('sprint_id')?.[0] || '',
-    createdAt: v.get('created_at')?.[0] || '',
-    answeredBy: v.get('answered_by')?.[0] || '',
-    answeredByName: v.get('answered_by_name')?.[0] || '',
-    answeredAt: v.get('answered_at')?.[0] || '',
+    sprintId: n.sprint_id || '',
+    createdAt: n.created_at || '',
+    answeredBy: n.answered_by || '',
+    answeredByName: n.answered_by_name || '',
+    answeredAt: n.answered_at || '',
   };
 };
 
@@ -92,19 +70,11 @@ export const handler = async (event) => {
     switch (httpMethod) {
       case 'GET': {
         if (questionId) {
-          const r = await query((g) => g.V().has('Question', 'id', questionId).valueMap().next());
-          if (!r.value) return res(404, { error: 'Question not found' });
-          return res(200, mapQuestion(r.value));
+          const q = await getNode({ label: 'Question', id: questionId });
+          if (!q) return res(404, { error: 'Question not found' });
+          return res(200, mapQuestion(q));
         }
-        const list = await query((g) =>
-          g
-            .V()
-            .has('Sprint', 'id', sprintId)
-            .out('CONTAINS')
-            .hasLabel('Question')
-            .valueMap()
-            .toList(),
-        );
+        const list = await listNodes({ sprintId, label: 'Question' });
         return res(200, list.map(mapQuestion));
       }
 
@@ -114,25 +84,25 @@ export const handler = async (event) => {
         const createdAt = new Date().toISOString();
         const questionsJson = JSON.stringify(data.questions);
 
-        await query((g) =>
-          g
-            .V()
-            .has('Sprint', 'id', sprintId)
-            .as('s')
-            .addV('Question')
-            .property('id', id)
-            .property('agent', data.agent || '')
-            .property('questions', questionsJson)
-            .property('structured_answer', '')
-            .property('draft_answer', '')
-            .property('sprint_id', sprintId)
-            .property('created_at', createdAt)
-            .as('q')
-            .addE('CONTAINS')
-            .from_('s')
-            .to('q')
-            .next(),
-        );
+        await addNode({
+          scope: { sprintId },
+          label: 'Question',
+          id,
+          properties: {
+            agent: data.agent || '',
+            questions: questionsJson,
+            structured_answer: '',
+            draft_answer: '',
+            sprint_id: sprintId,
+            created_at: createdAt,
+          },
+        });
+        await addEdge({
+          scope: { sprintId },
+          edgeLabel: 'CONTAINS',
+          from: { label: 'Sprint', id: sprintId },
+          to: { label: 'Question', id },
+        });
 
         return res(201, {
           id,
@@ -151,16 +121,16 @@ export const handler = async (event) => {
           const answerJson = JSON.stringify(data.structuredAnswer);
           const responder = getResponder(event);
           const answeredAt = new Date().toISOString();
-          await query((g) =>
-            g
-              .V()
-              .has('Question', 'id', questionId)
-              .property(cardinality.single, 'structured_answer', answerJson)
-              .property(cardinality.single, 'answered_by', responder.sub)
-              .property(cardinality.single, 'answered_by_name', responder.displayName)
-              .property(cardinality.single, 'answered_at', answeredAt)
-              .next(),
-          );
+          await updateNode({
+            label: 'Question',
+            id: questionId,
+            properties: {
+              structured_answer: answerJson,
+              answered_by: responder.sub,
+              answered_by_name: responder.displayName,
+              answered_at: answeredAt,
+            },
+          });
 
           // Sync answer to DynamoDB so the agent's ask_question poll sees it
           if (process.env.AGENT_QUESTIONS_TABLE) {
@@ -189,13 +159,11 @@ export const handler = async (event) => {
         // the agent's question-answered flow (status stays 'pending').
         if (data.draftAnswer !== undefined && data.structuredAnswer === undefined) {
           const draftJson = JSON.stringify(data.draftAnswer);
-          await query((g) =>
-            g
-              .V()
-              .has('Question', 'id', questionId)
-              .property(cardinality.single, 'draft_answer', draftJson)
-              .next(),
-          );
+          await updateNode({
+            label: 'Question',
+            id: questionId,
+            properties: { draft_answer: draftJson },
+          });
 
           // Sync draft to DynamoDB (does NOT change status)
           if (process.env.AGENT_QUESTIONS_TABLE) {
@@ -212,63 +180,46 @@ export const handler = async (event) => {
           }
         }
 
-        // Add INFLUENCES edges when answer is recorded
+        // Add INFLUENCES edges when answer is recorded. The Question lives in the
+        // sprint partition, so its edges are sprint-scoped.
+        const hasInfluences =
+          data.influencesRequirementIds || data.influencesUserStoryIds || data.influencesTaskIds;
+        const sprintScope = hasInfluences
+          ? { sprintId: (await getNode({ label: 'Question', id: questionId }))?.sprint_id }
+          : null;
         if (data.influencesRequirementIds) {
           for (const rId of data.influencesRequirementIds) {
-            await query((g) =>
-              g
-                .V()
-                .has('Question', 'id', questionId)
-                .as('q')
-                .V()
-                .has('Requirement', 'id', rId)
-                .as('r')
-                .addE('INFLUENCES')
-                .from_('q')
-                .to('r')
-                .next(),
-            );
+            await addEdge({
+              scope: sprintScope,
+              edgeLabel: 'INFLUENCES',
+              from: { label: 'Question', id: questionId },
+              to: { label: 'Requirement', id: rId },
+            });
           }
         }
         if (data.influencesUserStoryIds) {
           for (const usId of data.influencesUserStoryIds) {
-            await query((g) =>
-              g
-                .V()
-                .has('Question', 'id', questionId)
-                .as('q')
-                .V()
-                .has('UserStory', 'id', usId)
-                .as('us')
-                .addE('INFLUENCES')
-                .from_('q')
-                .to('us')
-                .next(),
-            );
+            await addEdge({
+              scope: sprintScope,
+              edgeLabel: 'INFLUENCES',
+              from: { label: 'Question', id: questionId },
+              to: { label: 'UserStory', id: usId },
+            });
           }
         }
         if (data.influencesTaskIds) {
           for (const tId of data.influencesTaskIds) {
-            await query((g) =>
-              g
-                .V()
-                .has('Question', 'id', questionId)
-                .as('q')
-                .V()
-                .has('Task', 'id', tId)
-                .as('t')
-                .addE('INFLUENCES')
-                .from_('q')
-                .to('t')
-                .next(),
-            );
+            await addEdge({
+              scope: sprintScope,
+              edgeLabel: 'INFLUENCES',
+              from: { label: 'Question', id: questionId },
+              to: { label: 'Task', id: tId },
+            });
           }
         }
 
-        const updated = await query((g) =>
-          g.V().has('Question', 'id', questionId).valueMap().next(),
-        );
-        return res(200, mapQuestion(updated.value));
+        const updated = await getNode({ label: 'Question', id: questionId });
+        return res(200, mapQuestion(updated));
       }
 
       default:

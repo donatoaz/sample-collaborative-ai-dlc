@@ -161,7 +161,8 @@ module "lambda" {
     module.dynamodb.agent_questions_table_arn,
     module.dynamodb.yjs_documents_table_arn,
     module.dynamodb.agent_pool_table_arn,
-    module.dynamodb.agent_outputs_table_arn
+    module.dynamodb.agent_outputs_table_arn,
+    module.dynamodb.graph_table_arn
   ]
   artifacts_bucket_name          = module.s3.artifacts_bucket_name
   artifacts_bucket_arn           = module.s3.artifacts_bucket_arn
@@ -178,6 +179,8 @@ module "lambda" {
   state_machine_arn              = "arn:${local.partition}:states:${var.aws_region}:${data.aws_caller_identity.current.account_id}:stateMachine:${var.project_name}-agent-workflow-${var.environment}"
   agent_questions_table_name     = module.dynamodb.agent_questions_table_name
   agent_questions_table_arn      = module.dynamodb.agent_questions_table_arn
+  graph_table_name               = module.dynamodb.graph_table_name
+  graph_table_arn                = module.dynamodb.graph_table_arn
   cognito_user_pool_id           = module.auth.user_pool_id
   cognito_user_pool_arn          = module.auth.user_pool_arn
   cors_allowed_origins           = "https://${module.frontend.cloudfront_domain_name},http://localhost:5173"
@@ -296,6 +299,8 @@ module "agent_questions" {
   environment                = var.environment
   agent_questions_table_name = module.dynamodb.agent_questions_table_name
   agent_questions_table_arn  = module.dynamodb.agent_questions_table_arn
+  graph_table_name           = module.dynamodb.graph_table_name
+  graph_table_arn            = module.dynamodb.graph_table_arn
   connections_table_name     = module.dynamodb.connections_table_name
   connections_table_arn      = module.dynamodb.connections_table_arn
   websocket_api_endpoint     = module.realtime.websocket_api_endpoint
@@ -338,6 +343,8 @@ module "agents" {
   ecs_cluster_arn             = module.compute.cluster_arn
   agent_pool_table_name       = module.dynamodb.agent_pool_table_name
   agent_pool_table_arn        = module.dynamodb.agent_pool_table_arn
+  graph_table_name            = module.dynamodb.graph_table_name
+  graph_table_arn             = module.dynamodb.graph_table_arn
   agents_lambda_name          = "${var.project_name}-agents-${var.environment}"
   agents_lambda_arn           = "arn:${local.partition}:lambda:${var.aws_region}:${data.aws_caller_identity.current.account_id}:function:${var.project_name}-agents-${var.environment}"
   create_pr_lambda_name       = module.orchestration.create_pr_lambda_name
@@ -373,6 +380,8 @@ module "orchestration" {
   agent_task_definition_family_arn = module.agents.agent_task_definition_family_arn
   agent_questions_table_name       = module.dynamodb.agent_questions_table_name
   agent_questions_table_arn        = module.dynamodb.agent_questions_table_arn
+  graph_table_name                 = module.dynamodb.graph_table_name
+  graph_table_arn                  = module.dynamodb.graph_table_arn
   agent_outputs_table_name         = module.dynamodb.agent_outputs_table_name
   agent_outputs_table_arn          = module.dynamodb.agent_outputs_table_arn
   connections_table_name           = module.dynamodb.connections_table_name

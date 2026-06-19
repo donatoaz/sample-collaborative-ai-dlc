@@ -1,55 +1,43 @@
-const gremlin = require('gremlin');
 const { randomUUID } = require('crypto');
-const { fromNodeProviderChain } = require('@aws-sdk/credential-providers');
-const { getUrlAndHeaders } = require('gremlin-aws-sigv4/lib/utils');
 const { buildResponse } = require('./shared/response');
+const {
+  getNode,
+  listNodes,
+  addNode,
+  updateNode,
+  deleteNode,
+  addEdge,
+} = require('./shared/graph-ddb');
 
-const DriverRemoteConnection = gremlin.driver.DriverRemoteConnection;
-const traversal = gremlin.process.AnonymousTraversalSource.traversal;
-const { cardinality } = gremlin.process;
+// Multi-tenant partitioning (the Gremlin PartitionStrategy / GREMLIN_PARTITION)
+// is deferred — the DynamoDB graph store does not replicate it. See the graph
+// migration open-decisions doc (D7).
 
-const getConnection = async () => {
-  const host = process.env.NEPTUNE_ENDPOINT;
-  const credentials = await fromNodeProviderChain()();
-  credentials.region = process.env.AWS_REGION || 'us-east-1';
-  const connInfo = getUrlAndHeaders(host, '8182', credentials, '/gremlin', 'wss');
-  return new DriverRemoteConnection(connInfo.url, { headers: connInfo.headers });
-};
-
-const mapInfo = (v) => ({
-  id: v.get('id')?.[0] || '',
-  type: v.get('type')?.[0] || '',
-  title: v.get('title')?.[0] || '',
-  content: v.get('content')?.[0] || '',
-  sprintId: v.get('sprint_id')?.[0] || '',
-  createdAt: v.get('createdAt')?.[0] || '',
+const mapInfo = (n) => ({
+  id: n.id || '',
+  type: n.type || '',
+  title: n.title || '',
+  content: n.content || '',
+  sprintId: n.sprint_id || '',
+  createdAt: n.createdAt || '',
 });
 
 exports.handler = async (event) => {
   const res = buildResponse(event);
   if (event.httpMethod === 'OPTIONS') return res(200, {});
 
-  let conn;
   try {
-    conn = await getConnection();
-    const g = traversal().withRemote(conn);
     const { httpMethod, pathParameters, body } = event;
     const { sprintId, infoId } = pathParameters || {};
 
     switch (httpMethod) {
       case 'GET': {
         if (infoId) {
-          const r = await g.V().has('GeneralInfo', 'id', infoId).valueMap().next();
-          if (!r.value) return res(404, { error: 'GeneralInfo not found' });
-          return res(200, mapInfo(r.value));
+          const info = await getNode({ label: 'GeneralInfo', id: infoId });
+          if (!info) return res(404, { error: 'GeneralInfo not found' });
+          return res(200, mapInfo(info));
         }
-        const list = await g
-          .V()
-          .has('Sprint', 'id', sprintId)
-          .out('CONTAINS')
-          .hasLabel('GeneralInfo')
-          .valueMap()
-          .toList();
+        const list = await listNodes({ sprintId, label: 'GeneralInfo' });
         return res(200, list.map(mapInfo));
       }
 
@@ -58,22 +46,24 @@ exports.handler = async (event) => {
         const id = randomUUID();
         const now = new Date().toISOString();
 
-        await g
-          .V()
-          .has('Sprint', 'id', sprintId)
-          .as('s')
-          .addV('GeneralInfo')
-          .property('id', id)
-          .property('type', data.type)
-          .property('title', data.title)
-          .property('content', data.content || '')
-          .property('sprint_id', sprintId)
-          .property('createdAt', now)
-          .as('gi')
-          .addE('CONTAINS')
-          .from_('s')
-          .to('gi')
-          .next();
+        await addNode({
+          scope: { sprintId },
+          label: 'GeneralInfo',
+          id,
+          properties: {
+            type: data.type,
+            title: data.title,
+            content: data.content || '',
+            sprint_id: sprintId,
+            createdAt: now,
+          },
+        });
+        await addEdge({
+          scope: { sprintId },
+          edgeLabel: 'CONTAINS',
+          from: { label: 'Sprint', id: sprintId },
+          to: { label: 'GeneralInfo', id },
+        });
 
         return res(201, {
           id,
@@ -87,30 +77,19 @@ exports.handler = async (event) => {
 
       case 'PUT': {
         const data = JSON.parse(body);
-        if (data.type)
-          await g
-            .V()
-            .has('GeneralInfo', 'id', infoId)
-            .property(cardinality.single, 'type', data.type)
-            .next();
-        if (data.title)
-          await g
-            .V()
-            .has('GeneralInfo', 'id', infoId)
-            .property(cardinality.single, 'title', data.title)
-            .next();
-        if (data.content !== undefined)
-          await g
-            .V()
-            .has('GeneralInfo', 'id', infoId)
-            .property(cardinality.single, 'content', data.content)
-            .next();
-        const updated = await g.V().has('GeneralInfo', 'id', infoId).valueMap().next();
-        return res(200, mapInfo(updated.value));
+        const props = {};
+        if (data.type) props.type = data.type;
+        if (data.title) props.title = data.title;
+        if (data.content !== undefined) props.content = data.content;
+        if (Object.keys(props).length > 0) {
+          await updateNode({ label: 'GeneralInfo', id: infoId, properties: props });
+        }
+        const updated = await getNode({ label: 'GeneralInfo', id: infoId });
+        return res(200, mapInfo(updated));
       }
 
       case 'DELETE': {
-        await g.V().has('GeneralInfo', 'id', infoId).drop().next();
+        await deleteNode({ label: 'GeneralInfo', id: infoId });
         return res(204, {});
       }
 
@@ -120,10 +99,5 @@ exports.handler = async (event) => {
   } catch (err) {
     console.error('Error:', err);
     return res(500, { error: 'Internal server error' });
-  } finally {
-    if (conn)
-      try {
-        await conn.close();
-      } catch {}
   }
 };

@@ -68,3 +68,13 @@ output "agent_pool_table_arn" {
   description = "ARN of the agent pool table"
   value       = aws_dynamodb_table.agent_pool.arn
 }
+
+output "graph_table_name" {
+  description = "Name of the graph table"
+  value       = aws_dynamodb_table.graph.name
+}
+
+output "graph_table_arn" {
+  description = "ARN of the graph table"
+  value       = aws_dynamodb_table.graph.arn
+}

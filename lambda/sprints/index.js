@@ -1,55 +1,52 @@
-import gremlin from 'gremlin';
-import { PartitionStrategy } from 'gremlin/lib/process/traversal-strategy.js';
 import { randomUUID } from 'node:crypto';
-import { fromNodeProviderChain } from '@aws-sdk/credential-providers';
-import { getUrlAndHeaders } from 'gremlin-aws-sigv4/lib/utils.js';
 import { buildResponse } from '../shared/response.js';
+import {
+  getNode,
+  listNodes,
+  addNode,
+  updateNode,
+  deleteNode,
+  addEdge,
+  dropEdge,
+  getNeighbors,
+  getSprintGraph,
+} from '../shared/graph-ddb.js';
 
-const DriverRemoteConnection = gremlin.driver.DriverRemoteConnection;
-const traversal = gremlin.process.AnonymousTraversalSource.traversal;
-
-const getConnection = async () => {
-  const host = process.env.NEPTUNE_ENDPOINT;
-  const port = process.env.GREMLIN_PORT ?? '8182';
-  const protocol = process.env.GREMLIN_PROTOCOL ?? 'wss';
-
-  const credentials = await fromNodeProviderChain()();
-  credentials.region = process.env.AWS_REGION ?? 'us-east-1';
-  const { url, headers } = getUrlAndHeaders(host, port, credentials, '/gremlin', protocol);
-  return new DriverRemoteConnection(url, { headers });
-};
+// Multi-tenant partitioning (the Gremlin PartitionStrategy / GREMLIN_PARTITION)
+// is deferred — the DynamoDB graph store does not replicate it. See the graph
+// migration open-decisions doc (D7).
 
 const VALID_PHASES = ['INCEPTION', 'CONSTRUCTION', 'REVIEW', 'COMPLETED'];
 
 const nonEmpty = (s) => (s && s !== '' ? s : null);
 
-// Map the polymorphic tracker_* properties on a Sprint vertex into the
+// Map the polymorphic tracker_* properties on a Sprint node into the
 // normalized `tracker` DTO. Returns null when the sprint has no linked
 // tracker resource (legacy sprints without a backfill, or sprints created
 // without an issue link).
-const mapTracker = (v) => {
-  const provider = nonEmpty(v.get('tracker_provider')?.[0]);
+const mapTracker = (n) => {
+  const provider = nonEmpty(n.tracker_provider);
   if (!provider) return null;
   return {
     provider,
-    instance: nonEmpty(v.get('tracker_instance')?.[0]),
-    externalProjectKey: nonEmpty(v.get('tracker_external_project_key')?.[0]),
-    resourceType: nonEmpty(v.get('tracker_resource_type')?.[0]),
-    resourceId: nonEmpty(v.get('tracker_resource_id')?.[0]),
-    resourceUrl: nonEmpty(v.get('tracker_resource_url')?.[0]),
+    instance: nonEmpty(n.tracker_instance),
+    externalProjectKey: nonEmpty(n.tracker_external_project_key),
+    resourceType: nonEmpty(n.tracker_resource_type),
+    resourceId: nonEmpty(n.tracker_resource_id),
+    resourceUrl: nonEmpty(n.tracker_resource_url),
   };
 };
 
-const mapSprint = (v) => {
-  const arn = v.get('current_execution_arn')?.[0];
-  const execId = v.get('current_execution_id')?.[0];
-  const status = v.get('current_agent_status')?.[0];
-  const prUrl = v.get('pr_url')?.[0];
-  const prNumber = v.get('pr_number')?.[0];
-  const branch = v.get('branch')?.[0];
-  const baseBranch = v.get('base_branch')?.[0];
+const mapSprint = (n) => {
+  const arn = n.current_execution_arn;
+  const execId = n.current_execution_id;
+  const status = n.current_agent_status;
+  const prUrl = n.pr_url;
+  const prNumber = n.pr_number;
+  const branch = n.branch;
+  const baseBranch = n.base_branch;
 
-  const tracker = mapTracker(v);
+  const tracker = mapTracker(n);
 
   // Surface issueNumber/issueUrl for backward compatibility with the original
   // GitHub-issue integration (#171). New writes always populate the polymorphic
@@ -62,22 +59,22 @@ const mapSprint = (v) => {
     issueNumber = tracker.resourceId;
     issueUrl = tracker.resourceUrl;
   } else {
-    issueNumber = nonEmpty(v.get('issue_number')?.[0]);
-    issueUrl = nonEmpty(v.get('issue_url')?.[0]);
+    issueNumber = nonEmpty(n.issue_number);
+    issueUrl = nonEmpty(n.issue_url);
   }
 
   return {
-    id: v.get('id')?.[0] || '',
-    name: v.get('name')?.[0] || '',
-    description: v.get('description')?.[0] || '',
-    phase: v.get('phase')?.[0] || 'INCEPTION',
-    createdAt: v.get('created_at')?.[0] || '',
+    id: n.id || '',
+    name: n.name || '',
+    description: n.description || '',
+    phase: n.phase || 'INCEPTION',
+    createdAt: n.created_at || '',
     currentExecutionArn: arn && arn !== '' ? arn : null,
     currentExecutionId: execId && execId !== '' ? execId : null,
-    currentAgentType: v.get('current_agent_type')?.[0] || null,
+    currentAgentType: n.current_agent_type || null,
     currentAgentStatus: status && status !== '' ? status : null,
-    agentStartedAt: v.get('agent_started_at')?.[0] || null,
-    agentCompletedAt: v.get('agent_completed_at')?.[0] || null,
+    agentStartedAt: n.agent_started_at || null,
+    agentCompletedAt: n.agent_completed_at || null,
     prUrl: prUrl && prUrl !== '' ? prUrl : null,
     prNumber: prNumber && prNumber !== '' ? prNumber : null,
     branch: branch && branch !== '' ? branch : null,
@@ -92,35 +89,18 @@ export const handler = async (event) => {
   const res = buildResponse(event);
   if (event.httpMethod === 'OPTIONS') return res(200, {});
 
-  let conn;
   try {
-    conn = await getConnection();
-    let g = traversal().withRemote(conn);
-    if (process.env.GREMLIN_PARTITION) {
-      g = g.withStrategies(
-        new PartitionStrategy({
-          partitionKey: '_partition',
-          writePartition: process.env.GREMLIN_PARTITION,
-          readPartitions: [process.env.GREMLIN_PARTITION],
-        }),
-      );
-    }
     const { httpMethod, pathParameters, body } = event;
     const { projectId, sprintId } = pathParameters || {};
 
     switch (httpMethod) {
       case 'GET': {
         if (sprintId) {
-          const r = await g.V().has('Sprint', 'id', sprintId).valueMap().next();
-          if (!r.value) return res(404, { error: 'Sprint not found' });
-          return res(200, mapSprint(r.value));
+          const sprint = await getNode({ label: 'Sprint', id: sprintId });
+          if (!sprint) return res(404, { error: 'Sprint not found' });
+          return res(200, mapSprint(sprint));
         }
-        const list = await g
-          .V()
-          .has('Project', 'id', projectId)
-          .out('HAS_SPRINT')
-          .valueMap()
-          .toList();
+        const list = await listNodes({ projectId, label: 'Sprint' });
         return res(200, list.map(mapSprint));
       }
 
@@ -159,8 +139,8 @@ export const handler = async (event) => {
         } else if (issueNumber || issueUrl) {
           // Look up the parent project's git_repo so we can populate
           // externalProjectKey for the synthetic GitHub-issues tracker.
-          const projectVal = await g.V().has('Project', 'id', projectId).values('git_repo').next();
-          const externalProjectKey = projectVal.value || '';
+          const project = await getNode({ label: 'Project', id: projectId });
+          const externalProjectKey = project?.git_repo || '';
           trackerProperties = {
             provider: 'github-issues',
             instance: 'public',
@@ -171,34 +151,35 @@ export const handler = async (event) => {
           };
         }
 
-        let createTrav = g
-          .V()
-          .has('Project', 'id', projectId)
-          .as('p')
-          .addV('Sprint')
-          .property('id', id)
-          .property('name', data.name)
-          .property('description', data.description || '')
-          .property('phase', phase)
-          .property('sprint_id', id)
-          .property('created_at', createdAt)
-          .property('current_execution_arn', '')
-          .property('current_execution_id', '')
-          .property('current_agent_status', '')
-          .property('issue_number', issueNumber)
-          .property('issue_url', issueUrl);
-
+        const properties = {
+          name: data.name,
+          description: data.description || '',
+          phase,
+          sprint_id: id,
+          created_at: createdAt,
+          current_execution_arn: '',
+          current_execution_id: '',
+          current_agent_status: '',
+          issue_number: issueNumber,
+          issue_url: issueUrl,
+        };
         if (trackerProperties) {
-          createTrav = createTrav
-            .property('tracker_provider', trackerProperties.provider)
-            .property('tracker_instance', trackerProperties.instance)
-            .property('tracker_external_project_key', trackerProperties.externalProjectKey)
-            .property('tracker_resource_type', trackerProperties.resourceType)
-            .property('tracker_resource_id', trackerProperties.resourceId)
-            .property('tracker_resource_url', trackerProperties.resourceUrl);
+          properties.tracker_provider = trackerProperties.provider;
+          properties.tracker_instance = trackerProperties.instance;
+          properties.tracker_external_project_key = trackerProperties.externalProjectKey;
+          properties.tracker_resource_type = trackerProperties.resourceType;
+          properties.tracker_resource_id = trackerProperties.resourceId;
+          properties.tracker_resource_url = trackerProperties.resourceUrl;
         }
 
-        await createTrav.as('s').addE('HAS_SPRINT').from_('p').to('s').next();
+        // Sprint is a project-scoped node; HAS_SPRINT is a project-scoped edge.
+        await addNode({ scope: { projectId }, label: 'Sprint', id, properties });
+        await addEdge({
+          scope: { projectId },
+          edgeLabel: 'HAS_SPRINT',
+          from: { label: 'Project', id: projectId },
+          to: { label: 'Sprint', id },
+        });
 
         return res(201, {
           id,
@@ -228,8 +209,8 @@ export const handler = async (event) => {
         const raw = JSON.parse(body);
         console.log('PUT request - sprintId:', sprintId);
 
-        const existing = await g.V().has('Sprint', 'id', sprintId).valueMap().next();
-        if (!existing.value) return res(404, { error: 'Sprint not found' });
+        const existing = await getNode({ label: 'Sprint', id: sprintId });
+        if (!existing) return res(404, { error: 'Sprint not found' });
 
         // Agent state fields are system-write-only; strip them from user requests.
         // The orchestrator and pool-worker update these via internal invocations.
@@ -256,118 +237,63 @@ export const handler = async (event) => {
           if (!VALID_PHASES.includes(data.phase)) return res(400, { error: 'Invalid phase' });
         }
 
-        const { cardinality } = gremlin.process;
-
-        if (data.name) {
-          await g
-            .V()
-            .has('Sprint', 'id', sprintId)
-            .property(cardinality.single, 'name', data.name)
-            .next();
-        }
-        if (data.description !== undefined) {
-          await g
-            .V()
-            .has('Sprint', 'id', sprintId)
-            .property(cardinality.single, 'description', data.description)
-            .next();
-        }
-        if (data.phase) {
-          await g
-            .V()
-            .has('Sprint', 'id', sprintId)
-            .property(cardinality.single, 'phase', data.phase)
-            .next();
-        }
+        const props = {};
+        if (data.name) props.name = data.name;
+        if (data.description !== undefined) props.description = data.description;
+        if (data.phase) props.phase = data.phase;
 
         // Agent state fields (system-caller only)
-        if (data.currentExecutionArn !== undefined) {
-          await g
-            .V()
-            .has('Sprint', 'id', sprintId)
-            .property(cardinality.single, 'current_execution_arn', data.currentExecutionArn)
-            .next();
-        }
-        if (data.currentExecutionId !== undefined) {
-          await g
-            .V()
-            .has('Sprint', 'id', sprintId)
-            .property(cardinality.single, 'current_execution_id', data.currentExecutionId)
-            .next();
-        }
-        if (data.currentAgentType !== undefined) {
-          await g
-            .V()
-            .has('Sprint', 'id', sprintId)
-            .property(cardinality.single, 'current_agent_type', data.currentAgentType)
-            .next();
-        }
-        if (data.currentAgentStatus !== undefined) {
-          await g
-            .V()
-            .has('Sprint', 'id', sprintId)
-            .property(cardinality.single, 'current_agent_status', data.currentAgentStatus)
-            .next();
-        }
-        if (data.agentStartedAt !== undefined) {
-          await g
-            .V()
-            .has('Sprint', 'id', sprintId)
-            .property(cardinality.single, 'agent_started_at', data.agentStartedAt)
-            .next();
-        }
-        if (data.agentCompletedAt !== undefined) {
-          await g
-            .V()
-            .has('Sprint', 'id', sprintId)
-            .property(cardinality.single, 'agent_completed_at', data.agentCompletedAt)
-            .next();
-        }
-        if (data.prUrl !== undefined) {
-          await g
-            .V()
-            .has('Sprint', 'id', sprintId)
-            .property(cardinality.single, 'pr_url', data.prUrl || '')
-            .next();
-        }
-        if (data.prNumber !== undefined) {
-          await g
-            .V()
-            .has('Sprint', 'id', sprintId)
-            .property(cardinality.single, 'pr_number', data.prNumber ? String(data.prNumber) : '')
-            .next();
-        }
-        if (data.branch !== undefined) {
-          await g
-            .V()
-            .has('Sprint', 'id', sprintId)
-            .property(cardinality.single, 'branch', data.branch || '')
-            .next();
-        }
-        if (data.baseBranch !== undefined) {
-          await g
-            .V()
-            .has('Sprint', 'id', sprintId)
-            .property(cardinality.single, 'base_branch', data.baseBranch || '')
-            .next();
+        if (data.currentExecutionArn !== undefined)
+          props.current_execution_arn = data.currentExecutionArn;
+        if (data.currentExecutionId !== undefined)
+          props.current_execution_id = data.currentExecutionId;
+        if (data.currentAgentType !== undefined) props.current_agent_type = data.currentAgentType;
+        if (data.currentAgentStatus !== undefined)
+          props.current_agent_status = data.currentAgentStatus;
+        if (data.agentStartedAt !== undefined) props.agent_started_at = data.agentStartedAt;
+        if (data.agentCompletedAt !== undefined) props.agent_completed_at = data.agentCompletedAt;
+        if (data.prUrl !== undefined) props.pr_url = data.prUrl || '';
+        if (data.prNumber !== undefined)
+          props.pr_number = data.prNumber ? String(data.prNumber) : '';
+        if (data.branch !== undefined) props.branch = data.branch || '';
+        if (data.baseBranch !== undefined) props.base_branch = data.baseBranch || '';
+
+        if (Object.keys(props).length > 0) {
+          await updateNode({ label: 'Sprint', id: sprintId, properties: props });
         }
 
-        const updated = await g.V().has('Sprint', 'id', sprintId).valueMap().next();
-        return res(200, mapSprint(updated.value));
+        const updated = await getNode({ label: 'Sprint', id: sprintId });
+        return res(200, mapSprint(updated));
       }
 
       case 'DELETE': {
-        // Drop sprint and all contained vertices
-        await g
-          .V()
-          .has('Sprint', 'id', sprintId)
-          .union(
-            gremlin.process.statics.out('CONTAINS'),
-            gremlin.process.statics.out('HAS_REVIEW'),
-            gremlin.process.statics.identity(),
-          )
-          .drop()
-          .next();
+        // Drop sprint and all contained nodes. The sprint partition
+        // (SPRINT#<sprintId>) holds every node CONTAINS/HAS_REVIEW/etc. anchored
+        // to the sprint, so deleting that partition's nodes reproduces the
+        // Gremlin union(out('CONTAINS'), out('HAS_REVIEW'), identity()).drop().
+        const { nodes } = await getSprintGraph({ sprintId });
+        for (const node of nodes) {
+          if (node.label === 'Sprint' && node.id === sprintId) continue;
+          await deleteNode({ label: node.label, id: node.id });
+        }
+
+        // Drop the project-scoped HAS_SPRINT edge then the Sprint node itself.
+        const { nodes: projects } = await getNeighbors({
+          label: 'Sprint',
+          id: sprintId,
+          direction: 'in',
+          edgeLabel: 'HAS_SPRINT',
+        });
+        const parentProjectId = projects.find((p) => p.label === 'Project')?.id;
+        if (parentProjectId) {
+          await dropEdge({
+            scope: { projectId: parentProjectId },
+            edgeLabel: 'HAS_SPRINT',
+            from: { label: 'Project', id: parentProjectId },
+            to: { label: 'Sprint', id: sprintId },
+          });
+        }
+        await deleteNode({ label: 'Sprint', id: sprintId });
         return res(204, {});
       }
 
@@ -377,10 +303,5 @@ export const handler = async (event) => {
   } catch (err) {
     console.error('Error:', err);
     return res(500, { error: 'Internal server error' });
-  } finally {
-    if (conn)
-      try {
-        await conn.close();
-      } catch {}
   }
 };

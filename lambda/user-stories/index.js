@@ -1,54 +1,42 @@
-const gremlin = require('gremlin');
 const { randomUUID } = require('crypto');
-const { fromNodeProviderChain } = require('@aws-sdk/credential-providers');
-const { getUrlAndHeaders } = require('gremlin-aws-sigv4/lib/utils');
 const { buildResponse } = require('./shared/response');
+const {
+  getNode,
+  listNodes,
+  addNode,
+  updateNode,
+  deleteNode,
+  addEdge,
+} = require('./shared/graph-ddb');
 
-const DriverRemoteConnection = gremlin.driver.DriverRemoteConnection;
-const traversal = gremlin.process.AnonymousTraversalSource.traversal;
-const { cardinality } = gremlin.process;
+// Multi-tenant partitioning (the Gremlin PartitionStrategy / GREMLIN_PARTITION)
+// is deferred — the DynamoDB graph store does not replicate it. See the graph
+// migration open-decisions doc (D7).
 
-const getConnection = async () => {
-  const host = process.env.NEPTUNE_ENDPOINT;
-  const credentials = await fromNodeProviderChain()();
-  credentials.region = process.env.AWS_REGION || 'us-east-1';
-  const connInfo = getUrlAndHeaders(host, '8182', credentials, '/gremlin', 'wss');
-  return new DriverRemoteConnection(connInfo.url, { headers: connInfo.headers });
-};
-
-const mapStory = (v) => ({
-  id: v.get('id')?.[0] || '',
-  title: v.get('title')?.[0] || '',
-  description: v.get('description')?.[0] || '',
-  storyPoints: v.get('story_points')?.[0] || 0,
-  sprintId: v.get('sprint_id')?.[0] || '',
+const mapStory = (n) => ({
+  id: n.id || '',
+  title: n.title || '',
+  description: n.description || '',
+  storyPoints: n.story_points || 0,
+  sprintId: n.sprint_id || '',
 });
 
 exports.handler = async (event) => {
   const res = buildResponse(event);
   if (event.httpMethod === 'OPTIONS') return res(200, {});
 
-  let conn;
   try {
-    conn = await getConnection();
-    const g = traversal().withRemote(conn);
     const { httpMethod, pathParameters, body } = event;
     const { sprintId, storyId } = pathParameters || {};
 
     switch (httpMethod) {
       case 'GET': {
         if (storyId) {
-          const r = await g.V().has('UserStory', 'id', storyId).valueMap().next();
-          if (!r.value) return res(404, { error: 'User story not found' });
-          return res(200, mapStory(r.value));
+          const story = await getNode({ label: 'UserStory', id: storyId });
+          if (!story) return res(404, { error: 'User story not found' });
+          return res(200, mapStory(story));
         }
-        const list = await g
-          .V()
-          .has('Sprint', 'id', sprintId)
-          .out('CONTAINS')
-          .hasLabel('UserStory')
-          .valueMap()
-          .toList();
+        const list = await listNodes({ sprintId, label: 'UserStory' });
         return res(200, list.map(mapStory));
       }
 
@@ -56,35 +44,32 @@ exports.handler = async (event) => {
         const data = JSON.parse(body);
         const id = randomUUID();
 
-        await g
-          .V()
-          .has('Sprint', 'id', sprintId)
-          .as('s')
-          .addV('UserStory')
-          .property('id', id)
-          .property('title', data.title)
-          .property('description', data.description || '')
-          .property('story_points', data.storyPoints || 0)
-          .property('sprint_id', sprintId)
-          .as('us')
-          .addE('CONTAINS')
-          .from_('s')
-          .to('us')
-          .next();
+        await addNode({
+          scope: { sprintId },
+          label: 'UserStory',
+          id,
+          properties: {
+            title: data.title,
+            description: data.description || '',
+            story_points: data.storyPoints || 0,
+            sprint_id: sprintId,
+          },
+        });
+        await addEdge({
+          scope: { sprintId },
+          edgeLabel: 'CONTAINS',
+          from: { label: 'Sprint', id: sprintId },
+          to: { label: 'UserStory', id },
+        });
 
         // BREAKS_INTO from Requirement
         if (data.requirementId) {
-          await g
-            .V()
-            .has('Requirement', 'id', data.requirementId)
-            .as('r')
-            .V()
-            .has('UserStory', 'id', id)
-            .as('us')
-            .addE('BREAKS_INTO')
-            .from_('r')
-            .to('us')
-            .next();
+          await addEdge({
+            scope: { sprintId },
+            edgeLabel: 'BREAKS_INTO',
+            from: { label: 'Requirement', id: data.requirementId },
+            to: { label: 'UserStory', id },
+          });
         }
 
         return res(201, {
@@ -98,30 +83,19 @@ exports.handler = async (event) => {
 
       case 'PUT': {
         const data = JSON.parse(body);
-        if (data.title)
-          await g
-            .V()
-            .has('UserStory', 'id', storyId)
-            .property(cardinality.single, 'title', data.title)
-            .next();
-        if (data.description !== undefined)
-          await g
-            .V()
-            .has('UserStory', 'id', storyId)
-            .property(cardinality.single, 'description', data.description)
-            .next();
-        if (data.storyPoints !== undefined)
-          await g
-            .V()
-            .has('UserStory', 'id', storyId)
-            .property(cardinality.single, 'story_points', data.storyPoints)
-            .next();
-        const updated = await g.V().has('UserStory', 'id', storyId).valueMap().next();
-        return res(200, mapStory(updated.value));
+        const props = {};
+        if (data.title) props.title = data.title;
+        if (data.description !== undefined) props.description = data.description;
+        if (data.storyPoints !== undefined) props.story_points = data.storyPoints;
+        if (Object.keys(props).length > 0) {
+          await updateNode({ label: 'UserStory', id: storyId, properties: props });
+        }
+        const updated = await getNode({ label: 'UserStory', id: storyId });
+        return res(200, mapStory(updated));
       }
 
       case 'DELETE': {
-        await g.V().has('UserStory', 'id', storyId).drop().next();
+        await deleteNode({ label: 'UserStory', id: storyId });
         return res(204, {});
       }
 
@@ -131,10 +105,5 @@ exports.handler = async (event) => {
   } catch (err) {
     console.error('Error:', err);
     return res(500, { error: 'Internal server error' });
-  } finally {
-    if (conn)
-      try {
-        await conn.close();
-      } catch {}
   }
 };

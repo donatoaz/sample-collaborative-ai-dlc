@@ -1,39 +1,53 @@
-import gremlin from 'gremlin';
-import { PartitionStrategy } from 'gremlin/lib/process/traversal-strategy.js';
-import { fromNodeProviderChain } from '@aws-sdk/credential-providers';
-import { getUrlAndHeaders } from 'gremlin-aws-sigv4/lib/utils.js';
+import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
+import { DynamoDBDocumentClient, ScanCommand, BatchWriteCommand } from '@aws-sdk/lib-dynamodb';
 
-const DriverRemoteConnection = gremlin.driver.DriverRemoteConnection;
-const traversal = gremlin.process.AnonymousTraversalSource.traversal;
+// Admin tool — wipes the whole graph. Previously `g.V().drop()` against Neptune;
+// now it empties the DynamoDB graph table (env GRAPH_TABLE) via a paginated
+// Scan that projects only the primary key, then BatchWrite deletes in chunks of
+// 25 (the BatchWriteItem limit). Filename kept as-is to avoid churn; it no
+// longer touches Neptune. Multi-tenant partitioning is deferred (open-decisions
+// D7), so this purges every partition in the table.
 
-const getConnection = async () => {
-  const host = process.env.NEPTUNE_ENDPOINT;
-  const port = process.env.GREMLIN_PORT ?? '8182';
-  const protocol = process.env.GREMLIN_PROTOCOL ?? 'wss';
+const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({}));
 
-  const credentials = await fromNodeProviderChain()();
-  credentials.region = process.env.AWS_REGION ?? 'us-east-1';
-  const { url, headers } = getUrlAndHeaders(host, port, credentials, '/gremlin', protocol);
-  return new DriverRemoteConnection(url, { headers });
-};
+const BATCH_SIZE = 25;
 
 export const handler = async () => {
-  const conn = await getConnection();
-  try {
-    let g = traversal().withRemote(conn);
-    if (process.env.GREMLIN_PARTITION) {
-      g = g.withStrategies(
-        new PartitionStrategy({
-          partitionKey: '_partition',
-          writePartition: process.env.GREMLIN_PARTITION,
-          readPartitions: [process.env.GREMLIN_PARTITION],
+  const tableName = process.env.GRAPH_TABLE;
+  if (!tableName) {
+    return { statusCode: 500, error: 'GRAPH_TABLE env var not configured' };
+  }
+
+  let dropped = 0;
+  let ExclusiveStartKey;
+
+  do {
+    const page = await ddb.send(
+      new ScanCommand({
+        TableName: tableName,
+        // Only the key attributes are needed to issue deletes.
+        ProjectionExpression: 'scopeId, sortKey',
+        ExclusiveStartKey,
+      }),
+    );
+    const items = page.Items || [];
+
+    for (let i = 0; i < items.length; i += BATCH_SIZE) {
+      const chunk = items.slice(i, i + BATCH_SIZE);
+      await ddb.send(
+        new BatchWriteCommand({
+          RequestItems: {
+            [tableName]: chunk.map((item) => ({
+              DeleteRequest: { Key: { scopeId: item.scopeId, sortKey: item.sortKey } },
+            })),
+          },
         }),
       );
+      dropped += chunk.length;
     }
-    const count = await g.V().count().next();
-    await g.V().drop().next();
-    return { statusCode: 200, dropped: count.value };
-  } finally {
-    await conn.close();
-  }
+
+    ExclusiveStartKey = page.LastEvaluatedKey;
+  } while (ExclusiveStartKey);
+
+  return { statusCode: 200, dropped };
 };

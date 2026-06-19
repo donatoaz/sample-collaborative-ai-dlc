@@ -1,62 +1,39 @@
 import { beforeAll, beforeEach, afterAll, afterEach, describe, it, expect, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
-import gremlin from 'gremlin';
-import { PartitionStrategy } from 'gremlin/lib/process/traversal-strategy.js';
 import { mockClient } from 'aws-sdk-client-mock';
 import { DynamoDBDocumentClient, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 
 const NOW = new Date('2026-01-01T00:00:00.000Z');
 const QUESTIONS_TABLE = 'agent-questions-test';
 
-// File-level partition: every test in this file shares it.
-const PARTITION = `t-${randomUUID()}`;
+// Graph access goes through ../shared/graph-ddb.js (mocked with the in-memory
+// adjacency-list fake). The AGENT_QUESTIONS_TABLE sync still uses a real
+// DynamoDBDocumentClient, mocked with aws-sdk-client-mock.
+const graph = vi.hoisted(() => ({ instance: null }));
+
+vi.mock('../../shared/graph-ddb.js', async () => {
+  const { createGraphFake } = await import('../../../test/graph-ddb-fake.js');
+  graph.instance = createGraphFake();
+  return graph.instance.module;
+});
 
 const ddbMock = mockClient(DynamoDBDocumentClient);
 
 let handler;
-let close;
-let conn;
-let g;
 
 beforeAll(async () => {
-  vi.stubEnv('GREMLIN_PARTITION', PARTITION);
-  // If a developer has AWS_PROFILE set locally, the SDK preempts the env-var
-  // creds planted by globalSetup and tries to resolve the profile via SSO/IMDS,
-  // adding ~1s per getConnection call. Unset for the test process.
-  vi.stubEnv('AWS_PROFILE', undefined);
-  // The handler builds its neptune-lambda-client at import time from the env;
-  // globalSetup has already pointed GREMLIN_PROTOCOL at the plain-ws container,
-  // so useIam resolves to false and nothing is signed.
-  ({ handler, close } = await import('../index.js'));
-
-  // Direct gremlin connection for seeding. Uses the same partition so writes
-  // are visible to the handler under test.
-  const url = `ws://${process.env.NEPTUNE_ENDPOINT}:${process.env.GREMLIN_PORT}/gremlin`;
-  conn = new gremlin.driver.DriverRemoteConnection(url);
-  g = gremlin.process.AnonymousTraversalSource.traversal()
-    .withRemote(conn)
-    .withStrategies(
-      new PartitionStrategy({
-        partitionKey: '_partition',
-        writePartition: PARTITION,
-        readPartitions: [PARTITION],
-      }),
-    );
+  ({ handler } = await import('../index.js'));
 });
 
-afterAll(async () => {
+afterAll(() => {
   vi.unstubAllEnvs();
-  await close?.();
-  await conn?.close();
 });
 
-beforeEach(async () => {
-  await g.V().drop().next();
+beforeEach(() => {
+  graph.instance.reset();
   ddbMock.reset();
   ddbMock.on(UpdateCommand).resolves({});
   vi.stubEnv('AGENT_QUESTIONS_TABLE', QUESTIONS_TABLE);
-  // Pin Date so answered_at / Date.now() are assertable. Don't fake
-  // setTimeout/etc — gremlin's WebSocket driver uses real timers internally.
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(NOW);
 });
@@ -68,26 +45,27 @@ afterEach(() => {
 
 const STRUCTURED_QUESTIONS = [{ text: 'Which database?', type: 'single', options: [] }];
 
-const addSprint = async (sprintId) => g.addV('Sprint').property('id', sprintId).next();
+const addSprint = (sprintId) => {
+  graph.instance.seedNode(`PROJECT#p-${sprintId}`, 'Sprint', sprintId, {});
+};
 
-const addQuestion = async (sprintId, id) =>
-  g
-    .V()
-    .has('Sprint', 'id', sprintId)
-    .as('s')
-    .addV('Question')
-    .property('id', id)
-    .property('agent', 'inception')
-    .property('questions', JSON.stringify(STRUCTURED_QUESTIONS))
-    .property('structured_answer', '')
-    .property('draft_answer', '')
-    .property('sprint_id', sprintId)
-    .property('created_at', '2025-12-31T00:00:00.000Z')
-    .as('q')
-    .addE('CONTAINS')
-    .from_('s')
-    .to('q')
-    .next();
+const addQuestion = (sprintId, id) => {
+  const scope = `SPRINT#${sprintId}`;
+  graph.instance.seedNode(scope, 'Question', id, {
+    agent: 'inception',
+    questions: JSON.stringify(STRUCTURED_QUESTIONS),
+    structured_answer: '',
+    draft_answer: '',
+    sprint_id: sprintId,
+    created_at: '2025-12-31T00:00:00.000Z',
+  });
+  graph.instance.seedEdge(
+    scope,
+    'CONTAINS',
+    { label: 'Sprint', id: sprintId },
+    { label: 'Question', id },
+  );
+};
 
 const CLAIMS = {
   sub: 'user-1',
@@ -119,8 +97,8 @@ describe('GET /sprints/:sprintId/questions', () => {
   it('lists the sprint questions with unanswered fields defaulting to empty', async () => {
     const sprintId = `s-${randomUUID()}`;
     const questionId = `q-${randomUUID()}`;
-    await addSprint(sprintId);
-    await addQuestion(sprintId, questionId);
+    addSprint(sprintId);
+    addQuestion(sprintId, questionId);
 
     const res = await get(sprintId);
     expect(res.statusCode).toBe(200);
@@ -141,9 +119,9 @@ describe('GET /sprints/:sprintId/questions', () => {
   it('does not return questions belonging to a different sprint', async () => {
     const sprintId = `s-${randomUUID()}`;
     const otherSprintId = `s-${randomUUID()}`;
-    await addSprint(sprintId);
-    await addSprint(otherSprintId);
-    await addQuestion(otherSprintId, `q-${randomUUID()}`);
+    addSprint(sprintId);
+    addSprint(otherSprintId);
+    addQuestion(otherSprintId, `q-${randomUUID()}`);
 
     const res = await get(sprintId);
     expect(JSON.parse(res.body)).toEqual([]);
@@ -159,8 +137,8 @@ describe('PUT .../questions/:questionId — structured answer', () => {
   it('persists the answer with responder identity from the Cognito claims and maps it back', async () => {
     const sprintId = `s-${randomUUID()}`;
     const questionId = `q-${randomUUID()}`;
-    await addSprint(sprintId);
-    await addQuestion(sprintId, questionId);
+    addSprint(sprintId);
+    addQuestion(sprintId, questionId);
 
     const res = await put(sprintId, questionId, { structuredAnswer: ANSWER }, CLAIMS);
     expect(res.statusCode).toBe(200);
@@ -187,8 +165,8 @@ describe('PUT .../questions/:questionId — structured answer', () => {
   it('syncs the answer and responder to DynamoDB so the agent poll loop sees it', async () => {
     const sprintId = `s-${randomUUID()}`;
     const questionId = `q-${randomUUID()}`;
-    await addSprint(sprintId);
-    await addQuestion(sprintId, questionId);
+    addSprint(sprintId);
+    addQuestion(sprintId, questionId);
 
     await put(sprintId, questionId, { structuredAnswer: ANSWER }, CLAIMS);
 
@@ -211,8 +189,8 @@ describe('PUT .../questions/:questionId — structured answer', () => {
   it('falls back to the email claim when no display name is set', async () => {
     const sprintId = `s-${randomUUID()}`;
     const questionId = `q-${randomUUID()}`;
-    await addSprint(sprintId);
-    await addQuestion(sprintId, questionId);
+    addSprint(sprintId);
+    addQuestion(sprintId, questionId);
 
     const res = await put(
       sprintId,
@@ -228,8 +206,8 @@ describe('PUT .../questions/:questionId — structured answer', () => {
   it('still records the answer with empty responder fields when no authorizer claims exist', async () => {
     const sprintId = `s-${randomUUID()}`;
     const questionId = `q-${randomUUID()}`;
-    await addSprint(sprintId);
-    await addQuestion(sprintId, questionId);
+    addSprint(sprintId);
+    addQuestion(sprintId, questionId);
 
     const res = await put(sprintId, questionId, { structuredAnswer: ANSWER });
     expect(res.statusCode).toBe(200);
@@ -244,8 +222,8 @@ describe('PUT .../questions/:questionId — structured answer', () => {
     vi.stubEnv('AGENT_QUESTIONS_TABLE', undefined);
     const sprintId = `s-${randomUUID()}`;
     const questionId = `q-${randomUUID()}`;
-    await addSprint(sprintId);
-    await addQuestion(sprintId, questionId);
+    addSprint(sprintId);
+    addQuestion(sprintId, questionId);
 
     const res = await put(sprintId, questionId, { structuredAnswer: ANSWER }, CLAIMS);
     expect(res.statusCode).toBe(200);
@@ -257,8 +235,8 @@ describe('PUT .../questions/:questionId — draft answer', () => {
   it('saves the draft without stamping a responder or flipping the DDB status', async () => {
     const sprintId = `s-${randomUUID()}`;
     const questionId = `q-${randomUUID()}`;
-    await addSprint(sprintId);
-    await addQuestion(sprintId, questionId);
+    addSprint(sprintId);
+    addQuestion(sprintId, questionId);
 
     const res = await put(sprintId, questionId, { draftAnswer: ANSWER }, CLAIMS);
     expect(res.statusCode).toBe(200);
@@ -283,7 +261,7 @@ describe('PUT .../questions/:questionId — draft answer', () => {
 describe('POST /sprints/:sprintId/questions', () => {
   it('creates a question wired to the sprint and echoes it back', async () => {
     const sprintId = `s-${randomUUID()}`;
-    await addSprint(sprintId);
+    addSprint(sprintId);
 
     const res = await handler({
       httpMethod: 'POST',

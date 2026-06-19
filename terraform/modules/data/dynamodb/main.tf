@@ -173,6 +173,71 @@ resource "aws_dynamodb_table" "agent_outputs" {
   tags = var.tags
 }
 
+resource "aws_dynamodb_table" "graph" {
+  name           = "${var.project_name}-graph-${var.environment}"
+  billing_mode   = local.billing_mode
+  hash_key       = "scopeId"
+  range_key      = "sortKey"
+  read_capacity  = local.read_capacity
+  write_capacity = local.write_capacity
+
+  attribute {
+    name = "scopeId"
+    type = "S"
+  }
+
+  attribute {
+    name = "sortKey"
+    type = "S"
+  }
+
+  attribute {
+    name = "nodeKey"
+    type = "S"
+  }
+
+  attribute {
+    name = "gsiLabel"
+    type = "S"
+  }
+
+  attribute {
+    name = "gsiId"
+    type = "S"
+  }
+
+  global_secondary_index {
+    name            = "NodeByIdIndex"
+    projection_type = "ALL"
+    read_capacity   = local.read_capacity
+    write_capacity  = local.write_capacity
+
+    key_schema {
+      attribute_name = "nodeKey"
+      key_type       = "HASH"
+    }
+  }
+
+  global_secondary_index {
+    name            = "NodeByLabelIndex"
+    projection_type = "ALL"
+    read_capacity   = local.read_capacity
+    write_capacity  = local.write_capacity
+
+    key_schema {
+      attribute_name = "gsiLabel"
+      key_type       = "HASH"
+    }
+
+    key_schema {
+      attribute_name = "gsiId"
+      key_type       = "RANGE"
+    }
+  }
+
+  tags = var.tags
+}
+
 resource "aws_dynamodb_table" "agent_pool" {
   name           = "${var.project_name}-agent-pool-${var.environment}"
   billing_mode   = local.billing_mode

@@ -1,54 +1,31 @@
 import { beforeAll, beforeEach, afterAll, afterEach, describe, it, expect, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
-import gremlin from 'gremlin';
-import { PartitionStrategy } from 'gremlin/lib/process/traversal-strategy.js';
 
 const NOW = new Date('2026-01-01T00:00:00.000Z');
 
-// File-level partition: every test in this file shares it.
-const PARTITION = `t-${randomUUID()}`;
+// The handler delegates to ../shared/graph-ddb.js, mocked here with the
+// in-memory adjacency-list fake (see test/graph-ddb-fake.js) — no Gremlin
+// testcontainer needed.
+const graph = vi.hoisted(() => ({ instance: null }));
+
+vi.mock('../../shared/graph-ddb.js', async () => {
+  const { createGraphFake } = await import('../../../test/graph-ddb-fake.js');
+  graph.instance = createGraphFake();
+  return graph.instance.module;
+});
 
 let handler;
-let close;
-let conn;
-let g;
 
 beforeAll(async () => {
-  vi.stubEnv('GREMLIN_PARTITION', PARTITION);
-  // If a developer has AWS_PROFILE set locally, the SDK preempts the env-var
-  // creds planted by globalSetup and tries to resolve the profile via SSO/IMDS,
-  // adding ~1s per getConnection call. Unset for the test process.
-  vi.stubEnv('AWS_PROFILE', undefined);
-  // The handler builds its neptune-lambda-client at import time from the env;
-  // globalSetup has already pointed GREMLIN_PROTOCOL at the plain-ws container,
-  // so useIam resolves to false and nothing is signed.
-  ({ handler, close } = await import('../index.js'));
-
-  // Direct gremlin connection for seeding sprints. Uses the same partition so
-  // writes are visible to the handler under test.
-  const url = `ws://${process.env.NEPTUNE_ENDPOINT}:${process.env.GREMLIN_PORT}/gremlin`;
-  conn = new gremlin.driver.DriverRemoteConnection(url);
-  g = gremlin.process.AnonymousTraversalSource.traversal()
-    .withRemote(conn)
-    .withStrategies(
-      new PartitionStrategy({
-        partitionKey: '_partition',
-        writePartition: PARTITION,
-        readPartitions: [PARTITION],
-      }),
-    );
+  ({ handler } = await import('../index.js'));
 });
 
-afterAll(async () => {
+afterAll(() => {
   vi.unstubAllEnvs();
-  await close?.();
-  await conn?.close();
 });
 
-beforeEach(async () => {
-  await g.V().drop().next();
-  // Pin Date so the POST timestamp default is assertable. Don't fake
-  // setTimeout/etc — gremlin's WebSocket driver uses real timers internally.
+beforeEach(() => {
+  graph.instance.reset();
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(NOW);
 });
@@ -57,7 +34,9 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-const addSprint = async (sprintId) => g.addV('Sprint').property('id', sprintId).next();
+const addSprint = (sprintId) => {
+  graph.instance.seedNode(`PROJECT#p-${sprintId}`, 'Sprint', sprintId, {});
+};
 
 const get = (sprintId) => handler({ httpMethod: 'GET', pathParameters: { sprintId } });
 
@@ -76,7 +55,7 @@ describe('OPTIONS', () => {
 describe('GET /sprints/:sprintId/timeline', () => {
   it('returns an empty list when the sprint has no events', async () => {
     const sprintId = `s-${randomUUID()}`;
-    await addSprint(sprintId);
+    addSprint(sprintId);
 
     const res = await get(sprintId);
     expect(res.statusCode).toBe(200);
@@ -85,7 +64,7 @@ describe('GET /sprints/:sprintId/timeline', () => {
 
   it('returns events ordered by timestamp descending', async () => {
     const sprintId = `s-${randomUUID()}`;
-    await addSprint(sprintId);
+    addSprint(sprintId);
 
     await post(sprintId, {
       type: 'created',
@@ -111,7 +90,7 @@ describe('GET /sprints/:sprintId/timeline', () => {
 
   it('maps every persisted property into the camelCase response shape', async () => {
     const sprintId = `s-${randomUUID()}`;
-    await addSprint(sprintId);
+    addSprint(sprintId);
     await post(sprintId, {
       type: 'comment',
       title: 'A title',
@@ -140,8 +119,8 @@ describe('GET /sprints/:sprintId/timeline', () => {
   it('does not return events belonging to a different sprint', async () => {
     const sprintId = `s-${randomUUID()}`;
     const otherSprintId = `s-${randomUUID()}`;
-    await addSprint(sprintId);
-    await addSprint(otherSprintId);
+    addSprint(sprintId);
+    addSprint(otherSprintId);
     await post(otherSprintId, { type: 'created', title: 'Foreign' });
 
     const res = await get(sprintId);
@@ -152,7 +131,7 @@ describe('GET /sprints/:sprintId/timeline', () => {
 describe('POST /sprints/:sprintId/timeline', () => {
   it('creates an event, wires the HAS_TIMELINE_EVENT edge, and echoes it back', async () => {
     const sprintId = `s-${randomUUID()}`;
-    await addSprint(sprintId);
+    addSprint(sprintId);
 
     const res = await post(sprintId, {
       type: 'created',
@@ -183,7 +162,7 @@ describe('POST /sprints/:sprintId/timeline', () => {
 
   it('defaults timestamp to now and optional fields to empty strings', async () => {
     const sprintId = `s-${randomUUID()}`;
-    await addSprint(sprintId);
+    addSprint(sprintId);
 
     const res = await post(sprintId, { type: 'created', title: 'Minimal' });
     expect(res.statusCode).toBe(201);
@@ -202,7 +181,7 @@ describe('POST /sprints/:sprintId/timeline', () => {
 
   it('persists questionId so question events can deep-link to the question', async () => {
     const sprintId = `s-${randomUUID()}`;
-    await addSprint(sprintId);
+    addSprint(sprintId);
 
     const res = await post(sprintId, {
       type: 'question_answered',
@@ -222,7 +201,7 @@ describe('POST /sprints/:sprintId/timeline', () => {
 describe('method routing', () => {
   it('returns 405 for an unsupported method', async () => {
     const sprintId = `s-${randomUUID()}`;
-    await addSprint(sprintId);
+    addSprint(sprintId);
     const res = await handler({ httpMethod: 'PATCH', pathParameters: { sprintId } });
     expect(res.statusCode).toBe(405);
     expect(JSON.parse(res.body)).toEqual({ error: 'Method not allowed' });

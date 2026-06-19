@@ -1,39 +1,37 @@
 import { beforeAll, beforeEach, afterAll, afterEach, describe, it, expect, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
-import gremlin from 'gremlin';
-import { PartitionStrategy } from 'gremlin/lib/process/traversal-strategy.js';
 
 const NOW = new Date('2026-01-01T00:00:00.000Z');
-const PARTITION = `t-${randomUUID()}`;
 
-let handler;
-let conn;
-let g;
-
-beforeAll(async () => {
-  vi.stubEnv('GREMLIN_PARTITION', PARTITION);
-  vi.stubEnv('AWS_PROFILE', undefined);
-  ({ handler } = await import('../index.js'));
-
-  const url = `ws://${process.env.NEPTUNE_ENDPOINT}:${process.env.GREMLIN_PORT}/gremlin`;
-  conn = new gremlin.driver.DriverRemoteConnection(url);
-  g = gremlin.process.AnonymousTraversalSource.traversal()
-    .withRemote(conn)
-    .withStrategies(
-      new PartitionStrategy({
-        partitionKey: '_partition',
-        writePartition: PARTITION,
-        readPartitions: [PARTITION],
-      }),
-    );
+// The handler delegates all graph access to ../shared/graph-ddb.js. We mock that
+// module with an in-memory adjacency-list fake (see test/graph-ddb-fake.js), so
+// these tests no longer need the Gremlin testcontainer — they exercise the same
+// create/read/update/delete round-trips against the fake. vi.hoisted makes the
+// fake instance available inside the hoisted vi.mock factory.
+const graph = vi.hoisted(() => {
+  // Lazy-require inside the factory: the import would otherwise run before
+  // hoisting. The fake is pure ESM, so use dynamic import via a holder.
+  return { instance: null };
 });
 
-afterAll(async () => {
+vi.mock('../../shared/graph-ddb.js', async () => {
+  const { createGraphFake } = await import('../../../test/graph-ddb-fake.js');
+  graph.instance = createGraphFake();
+  return graph.instance.module;
+});
+
+let handler;
+
+beforeAll(async () => {
+  ({ handler } = await import('../index.js'));
+});
+
+afterAll(() => {
   vi.unstubAllEnvs();
-  await conn?.close();
 });
 
 beforeEach(() => {
+  graph.instance.reset();
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(NOW);
 });
@@ -52,36 +50,31 @@ const claims = (sub, email = `${sub}@x`) => ({
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-// Seed a project + sprint + member in the graph (the tasks lambda doesn't create these).
-const seedProjectAndSprint = async (ownerSub) => {
+// Seed a project + sprint + member in the graph fake (the tasks lambda doesn't
+// create these). Mirrors the old gremlin seeding: Project (project scope),
+// Sprint (project scope), HAS_SPRINT + HAS_MEMBER edges (project scope).
+const seedProjectAndSprint = (ownerSub) => {
   const projectId = randomUUID();
   const sprintId = randomUUID();
+  const g = graph.instance;
+  const pScope = `PROJECT#${projectId}`;
 
-  // Create user
-  await g.addV('User').property('id', ownerSub).property('email', `${ownerSub}@x`).next();
-
-  // Create project
-  await g.addV('Project').property('id', projectId).property('name', 'TestProject').next();
-
-  // HAS_MEMBER edge (Project -> User)
-  await g
-    .V()
-    .has('Project', 'id', projectId)
-    .addE('HAS_MEMBER')
-    .property('role', 'owner')
-    .to(gremlin.process.statics.V().has('User', 'id', ownerSub))
-    .next();
-
-  // Create sprint
-  await g.addV('Sprint').property('id', sprintId).property('name', 'Sprint 1').next();
-
-  // HAS_SPRINT edge (Project -> Sprint)
-  await g
-    .V()
-    .has('Project', 'id', projectId)
-    .addE('HAS_SPRINT')
-    .to(gremlin.process.statics.V().has('Sprint', 'id', sprintId))
-    .next();
+  g.seedNode(pScope, 'User', ownerSub, { email: `${ownerSub}@x` });
+  g.seedNode(pScope, 'Project', projectId, { name: 'TestProject' });
+  g.seedEdge(
+    pScope,
+    'HAS_MEMBER',
+    { label: 'Project', id: projectId },
+    { label: 'User', id: ownerSub },
+    { role: 'owner' },
+  );
+  g.seedNode(pScope, 'Sprint', sprintId, { name: 'Sprint 1' });
+  g.seedEdge(
+    pScope,
+    'HAS_SPRINT',
+    { label: 'Project', id: projectId },
+    { label: 'Sprint', id: sprintId },
+  );
 
   return { projectId, sprintId };
 };
@@ -111,7 +104,7 @@ describe('OPTIONS', () => {
 describe('POST /sprints/:sprintId/tasks', () => {
   it('creates a task with defaults', async () => {
     const sub = `u-${randomUUID()}`;
-    const { sprintId } = await seedProjectAndSprint(sub);
+    const { sprintId } = seedProjectAndSprint(sub);
     const created = await createTask(sub, sprintId, { title: 'My Task', description: 'desc' });
     expect(created).toEqual({
       id: expect.stringMatching(UUID_RE),
@@ -125,7 +118,7 @@ describe('POST /sprints/:sprintId/tasks', () => {
 
   it('creates a task with dependencies', async () => {
     const sub = `u-${randomUUID()}`;
-    const { sprintId } = await seedProjectAndSprint(sub);
+    const { sprintId } = seedProjectAndSprint(sub);
     const dep = await createTask(sub, sprintId, { title: 'Dep' });
     const task = await createTask(sub, sprintId, {
       title: 'Main',
@@ -138,7 +131,7 @@ describe('POST /sprints/:sprintId/tasks', () => {
 describe('GET /sprints/:sprintId/tasks', () => {
   it('lists tasks in a sprint', async () => {
     const sub = `u-${randomUUID()}`;
-    const { sprintId } = await seedProjectAndSprint(sub);
+    const { sprintId } = seedProjectAndSprint(sub);
     await createTask(sub, sprintId, { title: 'A' });
     await createTask(sub, sprintId, { title: 'B' });
 
@@ -155,7 +148,7 @@ describe('GET /sprints/:sprintId/tasks', () => {
 
   it('returns a single task by id', async () => {
     const sub = `u-${randomUUID()}`;
-    const { sprintId } = await seedProjectAndSprint(sub);
+    const { sprintId } = seedProjectAndSprint(sub);
     const { id } = await createTask(sub, sprintId, { title: 'Solo' });
 
     const res = await handler({
@@ -169,7 +162,7 @@ describe('GET /sprints/:sprintId/tasks', () => {
 
   it('returns 404 for non-existent task', async () => {
     const sub = `u-${randomUUID()}`;
-    const { sprintId } = await seedProjectAndSprint(sub);
+    const { sprintId } = seedProjectAndSprint(sub);
     const res = await handler({
       httpMethod: 'GET',
       pathParameters: { sprintId, taskId: 'nonexistent' },
@@ -182,7 +175,7 @@ describe('GET /sprints/:sprintId/tasks', () => {
 describe('PUT /sprints/:sprintId/tasks/:taskId', () => {
   it('updates task title when status is todo', async () => {
     const sub = `u-${randomUUID()}`;
-    const { sprintId } = await seedProjectAndSprint(sub);
+    const { sprintId } = seedProjectAndSprint(sub);
     const { id } = await createTask(sub, sprintId, { title: 'Old' });
 
     const res = await handler({
@@ -197,7 +190,7 @@ describe('PUT /sprints/:sprintId/tasks/:taskId', () => {
 
   it('allows status change regardless of current status', async () => {
     const sub = `u-${randomUUID()}`;
-    const { sprintId } = await seedProjectAndSprint(sub);
+    const { sprintId } = seedProjectAndSprint(sub);
     const { id } = await createTask(sub, sprintId, { title: 'T' });
 
     // Move to in_progress
@@ -223,7 +216,7 @@ describe('PUT /sprints/:sprintId/tasks/:taskId', () => {
 
   it('rejects non-status field edits when status is not todo', async () => {
     const sub = `u-${randomUUID()}`;
-    const { sprintId } = await seedProjectAndSprint(sub);
+    const { sprintId } = seedProjectAndSprint(sub);
     const { id } = await createTask(sub, sprintId, { title: 'T' });
 
     // Move to in_progress
@@ -247,7 +240,7 @@ describe('PUT /sprints/:sprintId/tasks/:taskId', () => {
 
   it('returns 401 when sub is missing', async () => {
     const sub = `u-${randomUUID()}`;
-    const { sprintId } = await seedProjectAndSprint(sub);
+    const { sprintId } = seedProjectAndSprint(sub);
     const { id } = await createTask(sub, sprintId, { title: 'T' });
 
     const res = await handler({
@@ -262,11 +255,11 @@ describe('PUT /sprints/:sprintId/tasks/:taskId', () => {
   it('returns 403 when user is not a project member', async () => {
     const sub = `u-${randomUUID()}`;
     const otherSub = `u-${randomUUID()}`;
-    const { sprintId } = await seedProjectAndSprint(sub);
+    const { sprintId } = seedProjectAndSprint(sub);
     const { id } = await createTask(sub, sprintId, { title: 'T' });
 
-    // Create a different user vertex
-    await g.addV('User').property('id', otherSub).property('email', `${otherSub}@x`).next();
+    // Create a different user vertex (no membership edge)
+    graph.instance.seedNode('PROJECT#x', 'User', otherSub, { email: `${otherSub}@x` });
 
     const res = await handler({
       httpMethod: 'PUT',
@@ -279,8 +272,8 @@ describe('PUT /sprints/:sprintId/tasks/:taskId', () => {
 
   it('returns 403 when task does not belong to sprint', async () => {
     const sub = `u-${randomUUID()}`;
-    const { sprintId } = await seedProjectAndSprint(sub);
-    const { sprintId: otherSprintId } = await seedProjectAndSprint(sub);
+    const { sprintId } = seedProjectAndSprint(sub);
+    const { sprintId: otherSprintId } = seedProjectAndSprint(sub);
     const { id } = await createTask(sub, sprintId, { title: 'T' });
 
     const res = await handler({
@@ -296,7 +289,7 @@ describe('PUT /sprints/:sprintId/tasks/:taskId', () => {
 describe('DELETE /sprints/:sprintId/tasks/:taskId', () => {
   it('deletes a task and returns 204', async () => {
     const sub = `u-${randomUUID()}`;
-    const { sprintId } = await seedProjectAndSprint(sub);
+    const { sprintId } = seedProjectAndSprint(sub);
     const { id } = await createTask(sub, sprintId, { title: 'Doomed' });
 
     const res = await handler({
@@ -319,7 +312,7 @@ describe('DELETE /sprints/:sprintId/tasks/:taskId', () => {
 describe('MCP servers sub-resource', () => {
   it('GET returns empty array for new task', async () => {
     const sub = `u-${randomUUID()}`;
-    const { sprintId } = await seedProjectAndSprint(sub);
+    const { sprintId } = seedProjectAndSprint(sub);
     const { id } = await createTask(sub, sprintId, { title: 'T' });
 
     const res = await handler({
@@ -334,7 +327,7 @@ describe('MCP servers sub-resource', () => {
 
   it('PUT saves valid mcp-servers config', async () => {
     const sub = `u-${randomUUID()}`;
-    const { sprintId } = await seedProjectAndSprint(sub);
+    const { sprintId } = seedProjectAndSprint(sub);
     const { id } = await createTask(sub, sprintId, { title: 'T' });
 
     const mcpServers = JSON.stringify([{ name: 'myServer', command: 'node', args: ['server.js'] }]);
@@ -352,7 +345,7 @@ describe('MCP servers sub-resource', () => {
 
   it('PUT rejects when task is not in todo status', async () => {
     const sub = `u-${randomUUID()}`;
-    const { sprintId } = await seedProjectAndSprint(sub);
+    const { sprintId } = seedProjectAndSprint(sub);
     const { id } = await createTask(sub, sprintId, { title: 'T' });
 
     // Move to in_progress
@@ -378,7 +371,7 @@ describe('Steering docs sub-resource', () => {
   it('PUT saves steering docs metadata', async () => {
     vi.stubEnv('ARTIFACTS_BUCKET', 'test-bucket');
     const sub = `u-${randomUUID()}`;
-    const { sprintId } = await seedProjectAndSprint(sub);
+    const { sprintId } = seedProjectAndSprint(sub);
     const { id } = await createTask(sub, sprintId, { title: 'T' });
 
     const res = await handler({
@@ -399,7 +392,7 @@ describe('Steering docs sub-resource', () => {
   it('PUT rejects invalid filenames', async () => {
     vi.stubEnv('ARTIFACTS_BUCKET', 'test-bucket');
     const sub = `u-${randomUUID()}`;
-    const { sprintId } = await seedProjectAndSprint(sub);
+    const { sprintId } = seedProjectAndSprint(sub);
     const { id } = await createTask(sub, sprintId, { title: 'T' });
 
     const res = await handler({
@@ -417,7 +410,7 @@ describe('Steering docs sub-resource', () => {
   it('PUT rejects non-.md filenames', async () => {
     vi.stubEnv('ARTIFACTS_BUCKET', 'test-bucket');
     const sub = `u-${randomUUID()}`;
-    const { sprintId } = await seedProjectAndSprint(sub);
+    const { sprintId } = seedProjectAndSprint(sub);
     const { id } = await createTask(sub, sprintId, { title: 'T' });
 
     const res = await handler({
@@ -434,7 +427,7 @@ describe('Steering docs sub-resource', () => {
   it('PUT rejects when task is not in todo status', async () => {
     vi.stubEnv('ARTIFACTS_BUCKET', 'test-bucket');
     const sub = `u-${randomUUID()}`;
-    const { sprintId } = await seedProjectAndSprint(sub);
+    const { sprintId } = seedProjectAndSprint(sub);
     const { id } = await createTask(sub, sprintId, { title: 'T' });
 
     await handler({
@@ -457,7 +450,7 @@ describe('Steering docs sub-resource', () => {
 
   it('PUT returns 500 when ARTIFACTS_BUCKET is not set', async () => {
     const sub = `u-${randomUUID()}`;
-    const { sprintId } = await seedProjectAndSprint(sub);
+    const { sprintId } = seedProjectAndSprint(sub);
     const { id } = await createTask(sub, sprintId, { title: 'T' });
 
     const res = await handler({
@@ -474,7 +467,7 @@ describe('Steering docs sub-resource', () => {
   it('PUT rejects more than 20 documents', async () => {
     vi.stubEnv('ARTIFACTS_BUCKET', 'test-bucket');
     const sub = `u-${randomUUID()}`;
-    const { sprintId } = await seedProjectAndSprint(sub);
+    const { sprintId } = seedProjectAndSprint(sub);
     const { id } = await createTask(sub, sprintId, { title: 'T' });
 
     const docs = Array.from({ length: 21 }, (_, i) => ({ filename: `doc${i}.md` }));

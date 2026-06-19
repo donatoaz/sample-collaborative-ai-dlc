@@ -1,36 +1,35 @@
-import gremlin from 'gremlin';
-import { PartitionStrategy } from 'gremlin/lib/process/traversal-strategy.js';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { fromNodeProviderChain } from '@aws-sdk/credential-providers';
-import { getUrlAndHeaders } from 'gremlin-aws-sigv4/lib/utils.js';
 import { buildResponse } from '../shared/response.js';
 import { validateMcpServersJson } from '../shared/mcp-validator.js';
+import {
+  getNode,
+  listNodes,
+  addNode,
+  updateNode,
+  deleteNode,
+  addEdge,
+  dropEdge,
+  getNeighbors,
+  hasMember,
+} from '../shared/graph-ddb.js';
 import { S3Client, PutObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 
-const DriverRemoteConnection = gremlin.driver.DriverRemoteConnection;
-const traversal = gremlin.process.AnonymousTraversalSource.traversal;
-const { cardinality } = gremlin.process;
+// Multi-tenant partitioning (the Gremlin PartitionStrategy / GREMLIN_PARTITION)
+// is deferred — the DynamoDB graph store does not replicate it. See the graph
+// migration open-decisions doc (D7).
 
-const getConnection = async () => {
-  const host = process.env.NEPTUNE_ENDPOINT;
-  const port = process.env.GREMLIN_PORT ?? '8182';
-  const protocol = process.env.GREMLIN_PROTOCOL ?? 'wss';
-
-  const credentials = await fromNodeProviderChain()();
-  credentials.region = process.env.AWS_REGION ?? 'us-east-1';
-  const { url, headers } = getUrlAndHeaders(host, port, credentials, '/gremlin', protocol);
-  return new DriverRemoteConnection(url, { headers });
-};
-
-const mapTask = (v) => ({
-  id: v.get('id')?.[0] || '',
-  title: v.get('title')?.[0] || '',
-  description: v.get('description')?.[0] || '',
-  status: v.get('status')?.[0] || 'todo',
-  sprintId: v.get('sprint_id')?.[0] || '',
-  dependencies: v.get('dependencies')?.[0] ? JSON.parse(v.get('dependencies')[0]) : [],
+// Map a graph node into the Task DTO. Node properties are stored as plain
+// attributes by graph-ddb, so this is a straight property read (no valueMap
+// array-unwrapping like the Gremlin path).
+const mapTask = (n) => ({
+  id: n.id || '',
+  title: n.title || '',
+  description: n.description || '',
+  status: n.status || 'todo',
+  sprintId: n.sprint_id || '',
+  dependencies: n.dependencies ? JSON.parse(n.dependencies) : [],
 });
 
 // ---------------------------------------------------------------------------
@@ -39,47 +38,39 @@ const mapTask = (v) => ({
 
 // Verify taskId belongs to sprintId AND caller is a project member.
 // Returns null on success, or a response on failure.
-async function authorizeTaskAccess(g, res, event, sprintId, taskId) {
+async function authorizeTaskAccess(res, event, sprintId, taskId) {
   const userId = event.requestContext?.authorizer?.claims?.sub;
   if (!userId) return res(401, { error: 'Unauthorized' });
 
-  // Validate taskId belongs to sprintId via CONTAINS edge
-  const belongs = await g
-    .V()
-    .has('Sprint', 'id', sprintId)
-    .out('CONTAINS')
-    .has('Task', 'id', taskId)
-    .hasNext();
-  if (!belongs) return res(403, { error: 'Task does not belong to this sprint' });
+  // Validate taskId belongs to sprintId (the Task carries its sprint_id, and the
+  // CONTAINS edge anchors it to the sprint partition).
+  const task = await getNode({ label: 'Task', id: taskId });
+  if (!task || task.sprint_id !== sprintId) {
+    return res(403, { error: 'Task does not belong to this sprint' });
+  }
 
-  // Derive projectId from sprint and check caller is a member
-  const projectVertex = await g
-    .V()
-    .has('Sprint', 'id', sprintId)
-    .in_('HAS_SPRINT')
-    .hasLabel('Project')
-    .values('id')
-    .next();
-  if (!projectVertex.value) return res(404, { error: 'Project not found for sprint' });
+  // Derive projectId from sprint: the Project --HAS_SPRINT--> Sprint edge lets us
+  // walk back to the owning Project node.
+  const { nodes: projects } = await getNeighbors({
+    label: 'Sprint',
+    id: sprintId,
+    direction: 'in',
+    edgeLabel: 'HAS_SPRINT',
+  });
+  const projectId = projects.find((p) => p.label === 'Project')?.id;
+  if (!projectId) return res(404, { error: 'Project not found for sprint' });
 
-  const projectId = projectVertex.value;
-
-  const isMember = await g
-    .V()
-    .has('Project', 'id', projectId)
-    .out('HAS_MEMBER')
-    .has('User', 'id', userId)
-    .hasNext();
+  const isMember = await hasMember({ projectId, userId });
   if (!isMember) return res(403, { error: 'Access denied' });
 
   return null;
 }
 
 // Verify task status is 'todo'. Returns null on success, or a response on failure.
-async function requireTodoStatus(g, res, taskId) {
-  const r = await g.V().has('Task', 'id', taskId).values('status').next();
-  if (!r.value) return res(404, { error: 'Task not found' });
-  if (r.value !== 'todo') {
+async function requireTodoStatus(res, taskId) {
+  const task = await getNode({ label: 'Task', id: taskId });
+  if (!task) return res(404, { error: 'Task not found' });
+  if (task.status !== 'todo') {
     return res(409, { error: 'Task settings can only be modified when status is todo' });
   }
   return null;
@@ -89,20 +80,7 @@ export const handler = async (event) => {
   const res = buildResponse(event);
   if (event.httpMethod === 'OPTIONS') return res(200, {});
 
-  let conn;
   try {
-    conn = await getConnection();
-    let g = traversal().withRemote(conn);
-    if (process.env.GREMLIN_PARTITION) {
-      g = g.withStrategies(
-        new PartitionStrategy({
-          partitionKey: '_partition',
-          writePartition: process.env.GREMLIN_PARTITION,
-          readPartitions: [process.env.GREMLIN_PARTITION],
-        }),
-      );
-    }
-
     const { httpMethod, pathParameters, body } = event;
     const { sprintId, taskId } = pathParameters || {};
 
@@ -114,26 +92,20 @@ export const handler = async (event) => {
     // ---------------------------------------------------------------------------
     const requestPath = event.path || '';
     if (taskId && requestPath.endsWith('/mcp-servers')) {
-      return await handleTaskMcpServers(g, res, event, httpMethod, sprintId, taskId, body);
+      return await handleTaskMcpServers(res, event, httpMethod, sprintId, taskId, body);
     }
     if (taskId && requestPath.endsWith('/steering-docs')) {
-      return await handleTaskSteeringDocs(g, res, event, httpMethod, sprintId, taskId, body);
+      return await handleTaskSteeringDocs(res, event, httpMethod, sprintId, taskId, body);
     }
 
     switch (httpMethod) {
       case 'GET': {
         if (taskId) {
-          const r = await g.V().has('Task', 'id', taskId).valueMap().next();
-          if (!r.value) return res(404, { error: 'Task not found' });
-          return res(200, mapTask(r.value));
+          const task = await getNode({ label: 'Task', id: taskId });
+          if (!task) return res(404, { error: 'Task not found' });
+          return res(200, mapTask(task));
         }
-        const list = await g
-          .V()
-          .has('Sprint', 'id', sprintId)
-          .out('CONTAINS')
-          .hasLabel('Task')
-          .valueMap()
-          .toList();
+        const list = await listNodes({ sprintId, label: 'Task' });
         return res(200, list.map(mapTask));
       }
 
@@ -142,64 +114,51 @@ export const handler = async (event) => {
         const id = randomUUID();
         const dependencies = data.dependencies || [];
 
-        await g
-          .V()
-          .has('Sprint', 'id', sprintId)
-          .as('s')
-          .addV('Task')
-          .property('id', id)
-          .property('title', data.title)
-          .property('description', data.description || '')
-          .property('status', data.status || 'todo')
-          .property('sprint_id', sprintId)
-          .property('dependencies', JSON.stringify(dependencies))
-          .as('t')
-          .addE('CONTAINS')
-          .from_('s')
-          .to('t')
-          .next();
+        await addNode({
+          scope: { sprintId },
+          label: 'Task',
+          id,
+          properties: {
+            title: data.title,
+            description: data.description || '',
+            status: data.status || 'todo',
+            sprint_id: sprintId,
+            dependencies: JSON.stringify(dependencies),
+          },
+        });
+        await addEdge({
+          scope: { sprintId },
+          edgeLabel: 'CONTAINS',
+          from: { label: 'Sprint', id: sprintId },
+          to: { label: 'Task', id },
+        });
 
         // BREAKS_INTO from Requirement and/or UserStory
         if (data.requirementId) {
-          await g
-            .V()
-            .has('Requirement', 'id', data.requirementId)
-            .as('r')
-            .V()
-            .has('Task', 'id', id)
-            .as('t')
-            .addE('BREAKS_INTO')
-            .from_('r')
-            .to('t')
-            .next();
+          await addEdge({
+            scope: { sprintId },
+            edgeLabel: 'BREAKS_INTO',
+            from: { label: 'Requirement', id: data.requirementId },
+            to: { label: 'Task', id },
+          });
         }
         if (data.userStoryId) {
-          await g
-            .V()
-            .has('UserStory', 'id', data.userStoryId)
-            .as('us')
-            .V()
-            .has('Task', 'id', id)
-            .as('t')
-            .addE('BREAKS_INTO')
-            .from_('us')
-            .to('t')
-            .next();
+          await addEdge({
+            scope: { sprintId },
+            edgeLabel: 'BREAKS_INTO',
+            from: { label: 'UserStory', id: data.userStoryId },
+            to: { label: 'Task', id },
+          });
         }
 
         // DEPENDS_ON edges for task dependencies
         for (const depId of dependencies) {
-          await g
-            .V()
-            .has('Task', 'id', id)
-            .as('t')
-            .V()
-            .has('Task', 'id', depId)
-            .as('dep')
-            .addE('DEPENDS_ON')
-            .from_('t')
-            .to('dep')
-            .next();
+          await addEdge({
+            scope: { sprintId },
+            edgeLabel: 'DEPENDS_ON',
+            from: { label: 'Task', id },
+            to: { label: 'Task', id: depId },
+          });
         }
 
         return res(201, {
@@ -213,7 +172,7 @@ export const handler = async (event) => {
       }
 
       case 'PUT': {
-        const authErr = await authorizeTaskAccess(g, res, event, sprintId, taskId);
+        const authErr = await authorizeTaskAccess(res, event, sprintId, taskId);
         if (authErr) return authErr;
 
         const data = JSON.parse(body);
@@ -222,75 +181,68 @@ export const handler = async (event) => {
         // Other field edits require status === 'todo'.
         const isStatusChangeOnly = Object.keys(data).length === 1 && data.status;
         if (!isStatusChangeOnly) {
-          const statusErr = await requireTodoStatus(g, res, taskId);
+          const statusErr = await requireTodoStatus(res, taskId);
           if (statusErr) return statusErr;
         }
 
-        if (data.title)
-          await g
-            .V()
-            .has('Task', 'id', taskId)
-            .property(cardinality.single, 'title', data.title)
-            .next();
-        if (data.description !== undefined)
-          await g
-            .V()
-            .has('Task', 'id', taskId)
-            .property(cardinality.single, 'description', data.description)
-            .next();
+        const props = {};
+        if (data.title) props.title = data.title;
+        if (data.description !== undefined) props.description = data.description;
         if (data.status) {
-          await g
-            .V()
-            .has('Task', 'id', taskId)
-            .property(cardinality.single, 'status', data.status)
-            .next();
+          props.status = data.status;
 
           // When resetting a task back to "todo", clear execution metadata so it can be re-dispatched cleanly.
           // This handles the case where a task was marked "done" or "failed" but the work was lost (e.g. push failed).
           if (data.status === 'todo') {
-            await g
-              .V()
-              .has('Task', 'id', taskId)
-              .property(cardinality.single, 'task_execution_id', '')
-              .property(cardinality.single, 'task_execution_arn', '')
-              .property(cardinality.single, 'task_execution_status', 'reset')
-              .next();
+            props.task_execution_id = '';
+            props.task_execution_arn = '';
+            props.task_execution_status = 'reset';
           }
         }
 
         // Update dependencies if provided
         if (data.dependencies !== undefined) {
-          await g
-            .V()
-            .has('Task', 'id', taskId)
-            .property(cardinality.single, 'dependencies', JSON.stringify(data.dependencies))
-            .next();
+          props.dependencies = JSON.stringify(data.dependencies);
+        }
 
+        if (Object.keys(props).length > 0) {
+          await updateNode({ label: 'Task', id: taskId, properties: props });
+        }
+
+        if (data.dependencies !== undefined) {
           // Remove old DEPENDS_ON edges
-          await g.V().has('Task', 'id', taskId).outE('DEPENDS_ON').drop().next();
+          const { edges } = await getNeighbors({
+            label: 'Task',
+            id: taskId,
+            direction: 'out',
+            edgeLabel: 'DEPENDS_ON',
+          });
+          for (const e of edges) {
+            await dropEdge({
+              scope: { sprintId },
+              edgeLabel: 'DEPENDS_ON',
+              from: { label: 'Task', id: taskId },
+              to: { label: 'Task', id: e.toId },
+            });
+          }
 
           // Add new DEPENDS_ON edges
           for (const depId of data.dependencies) {
-            await g
-              .V()
-              .has('Task', 'id', taskId)
-              .as('t')
-              .V()
-              .has('Task', 'id', depId)
-              .as('dep')
-              .addE('DEPENDS_ON')
-              .from_('t')
-              .to('dep')
-              .next();
+            await addEdge({
+              scope: { sprintId },
+              edgeLabel: 'DEPENDS_ON',
+              from: { label: 'Task', id: taskId },
+              to: { label: 'Task', id: depId },
+            });
           }
         }
 
-        const updated = await g.V().has('Task', 'id', taskId).valueMap().next();
-        return res(200, mapTask(updated.value));
+        const updated = await getNode({ label: 'Task', id: taskId });
+        return res(200, mapTask(updated));
       }
 
       case 'DELETE': {
-        await g.V().has('Task', 'id', taskId).drop().next();
+        await deleteNode({ label: 'Task', id: taskId });
         return res(204, {});
       }
 
@@ -300,11 +252,6 @@ export const handler = async (event) => {
   } catch (err) {
     console.error('Error:', err);
     return res(500, { error: 'Internal server error' });
-  } finally {
-    if (conn)
-      try {
-        await conn.close();
-      } catch {}
   }
 };
 
@@ -314,30 +261,22 @@ export const handler = async (event) => {
 // Manages task-level mcp_servers and steering_docs properties.
 // ---------------------------------------------------------------------------
 
-// Helper to extract Neptune valueMap property (handles Map and plain object)
-const getTaskVal = (v, key) => {
-  if (!v) return '';
-  const raw = v instanceof Map ? v.get(key) : v[key];
-  if (Array.isArray(raw)) return raw[0] ?? '';
-  return raw ?? '';
-};
-
 // ---------------------------------------------------------------------------
 // Task-level MCP servers: GET/PUT /sprints/{sprintId}/tasks/{taskId}/mcp-servers
 // ---------------------------------------------------------------------------
 
-async function handleTaskMcpServers(g, res, event, httpMethod, sprintId, taskId, body) {
+async function handleTaskMcpServers(res, event, httpMethod, sprintId, taskId, body) {
   if (httpMethod === 'GET') {
-    const r = await g.V().has('Task', 'id', taskId).valueMap('mcp_servers').next();
-    if (!r.value) return res(404, { error: 'Task not found' });
-    const raw = getTaskVal(r.value, 'mcp_servers') || '[]';
+    const task = await getNode({ label: 'Task', id: taskId });
+    if (!task) return res(404, { error: 'Task not found' });
+    const raw = task.mcp_servers || '[]';
     return res(200, { mcpServers: raw });
   }
 
   if (httpMethod === 'PUT') {
-    const authErr = await authorizeTaskAccess(g, res, event, sprintId, taskId);
+    const authErr = await authorizeTaskAccess(res, event, sprintId, taskId);
     if (authErr) return authErr;
-    const statusErr = await requireTodoStatus(g, res, taskId);
+    const statusErr = await requireTodoStatus(res, taskId);
     if (statusErr) return statusErr;
 
     const data = JSON.parse(body || '{}');
@@ -349,11 +288,7 @@ async function handleTaskMcpServers(g, res, event, httpMethod, sprintId, taskId,
         issues: validation.issues,
       });
     }
-    await g
-      .V()
-      .has('Task', 'id', taskId)
-      .property(cardinality.single, 'mcp_servers', mcpServersJson)
-      .next();
+    await updateNode({ label: 'Task', id: taskId, properties: { mcp_servers: mcpServersJson } });
     return res(200, { saved: true });
   }
 
@@ -364,17 +299,17 @@ async function handleTaskMcpServers(g, res, event, httpMethod, sprintId, taskId,
 // Task-level steering docs: GET/PUT /sprints/{sprintId}/tasks/{taskId}/steering-docs
 // ---------------------------------------------------------------------------
 
-async function handleTaskSteeringDocs(g, res, event, httpMethod, sprintId, taskId, body) {
+async function handleTaskSteeringDocs(res, event, httpMethod, sprintId, taskId, body) {
   const artifactsBucket = process.env.ARTIFACTS_BUCKET;
   const region = process.env.AWS_REGION || 'us-east-1';
   const s3 = new S3Client({ region });
 
   if (httpMethod === 'GET') {
-    const r = await g.V().has('Task', 'id', taskId).valueMap('steering_docs').next();
-    if (!r.value) return res(404, { error: 'Task not found' });
+    const task = await getNode({ label: 'Task', id: taskId });
+    if (!task) return res(404, { error: 'Task not found' });
     let docs = [];
     try {
-      docs = JSON.parse(getTaskVal(r.value, 'steering_docs') || '[]');
+      docs = JSON.parse(task.steering_docs || '[]');
     } catch {
       docs = [];
     }
@@ -400,9 +335,9 @@ async function handleTaskSteeringDocs(g, res, event, httpMethod, sprintId, taskI
   }
 
   if (httpMethod === 'PUT') {
-    const authErr = await authorizeTaskAccess(g, res, event, sprintId, taskId);
+    const authErr = await authorizeTaskAccess(res, event, sprintId, taskId);
     if (authErr) return authErr;
-    const statusErr = await requireTodoStatus(g, res, taskId);
+    const statusErr = await requireTodoStatus(res, taskId);
     if (statusErr) return statusErr;
 
     const data = JSON.parse(body || '{}');
@@ -420,18 +355,13 @@ async function handleTaskSteeringDocs(g, res, event, httpMethod, sprintId, taskI
     // Edge model: Project --HAS_SPRINT--> Sprint --CONTAINS--> Task
     let projectId = '';
     try {
-      const sprintResult = await g
-        .V()
-        .has('Task', 'id', taskId)
-        .in_('CONTAINS')
-        .hasLabel('Sprint')
-        .in_('HAS_SPRINT')
-        .hasLabel('Project')
-        .valueMap('id')
-        .next();
-      if (sprintResult.value) {
-        projectId = getTaskVal(sprintResult.value, 'id');
-      }
+      const { nodes: projects } = await getNeighbors({
+        label: 'Sprint',
+        id: sprintId,
+        direction: 'in',
+        edgeLabel: 'HAS_SPRINT',
+      });
+      projectId = projects.find((p) => p.label === 'Project')?.id || '';
     } catch (err) {
       console.error('[tasks] Failed to resolve projectId for task', taskId, err.message);
     }
@@ -468,13 +398,9 @@ async function handleTaskSteeringDocs(g, res, event, httpMethod, sprintId, taskI
       savedDocs.push({ filename: safeBase, s3Key });
     }
 
-    // Persist steering_docs metadata to Neptune
+    // Persist steering_docs metadata to the graph
     const metadataJson = JSON.stringify(savedDocs);
-    await g
-      .V()
-      .has('Task', 'id', taskId)
-      .property(cardinality.single, 'steering_docs', metadataJson)
-      .next();
+    await updateNode({ label: 'Task', id: taskId, properties: { steering_docs: metadataJson } });
 
     return res(200, { saved: true, uploadUrls });
   }

@@ -30,6 +30,22 @@ locals {
     ]
     Resource = local.neptune_resource_arn
   }
+
+  # Graph table CRUD permissions (Phase 1 of the Neptune to DynamoDB migration).
+  # Additive: the graph-using REST Lambdas keep their Neptune access; this grants
+  # read/write on the new adjacency-list table and its GSIs so application code
+  # can later cut over. Emitted only when a graph table ARN is supplied.
+  graph_statement = var.graph_table_arn != "" ? [
+    {
+      Effect = "Allow"
+      Action = [
+        "dynamodb:GetItem", "dynamodb:BatchGetItem", "dynamodb:PutItem",
+        "dynamodb:BatchWriteItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem",
+        "dynamodb:Query", "dynamodb:Scan"
+      ]
+      Resource = [var.graph_table_arn, "${var.graph_table_arn}/index/*"]
+    }
+  ] : []
 }
 
 # =============================================================================
@@ -71,14 +87,17 @@ resource "aws_iam_role_policy" "neptune_reader" {
   role = aws_iam_role.neptune_reader.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [
-      local.neptune_statement,
-      {
-        Effect   = "Allow"
-        Action   = ["dynamodb:GetItem"]
-        Resource = [var.git_connections_table_arn]
-      }
-    ]
+    Statement = concat(
+      [
+        local.neptune_statement,
+        {
+          Effect   = "Allow"
+          Action   = ["dynamodb:GetItem"]
+          Resource = [var.git_connections_table_arn]
+        }
+      ],
+      local.graph_statement,
+    )
   })
 }
 
@@ -106,14 +125,17 @@ resource "aws_iam_role_policy" "neptune_questions" {
   role = aws_iam_role.neptune_questions.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [
-      local.neptune_statement,
-      {
-        Effect   = "Allow"
-        Action   = ["dynamodb:GetItem", "dynamodb:UpdateItem"]
-        Resource = [var.agent_questions_table_arn]
-      }
-    ]
+    Statement = concat(
+      [
+        local.neptune_statement,
+        {
+          Effect   = "Allow"
+          Action   = ["dynamodb:GetItem", "dynamodb:UpdateItem"]
+          Resource = [var.agent_questions_table_arn]
+        }
+      ],
+      local.graph_statement,
+    )
   })
 }
 
@@ -381,14 +403,17 @@ resource "aws_iam_role_policy" "neptune_artifacts" {
   role = aws_iam_role.neptune_artifacts.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [
-      local.neptune_statement,
-      {
-        Effect   = "Allow"
-        Action   = ["s3:GetObject", "s3:PutObject"]
-        Resource = ["${var.artifacts_bucket_arn}/steering/*"]
-      }
-    ]
+    Statement = concat(
+      [
+        local.neptune_statement,
+        {
+          Effect   = "Allow"
+          Action   = ["s3:GetObject", "s3:PutObject"]
+          Resource = ["${var.artifacts_bucket_arn}/steering/*"]
+        }
+      ],
+      local.graph_statement,
+    )
   })
 }
 
@@ -435,6 +460,7 @@ module "projects_lambda" {
 
   environment_variables = {
     NEPTUNE_ENDPOINT      = var.neptune_endpoint
+    GRAPH_TABLE           = var.graph_table_name
     ENVIRONMENT           = var.environment
     CORS_ALLOWED_ORIGINS  = var.cors_allowed_origins
     GIT_CONNECTIONS_TABLE = var.git_connections_table_name
@@ -471,6 +497,7 @@ module "users_lambda" {
 
   environment_variables = {
     NEPTUNE_ENDPOINT     = var.neptune_endpoint
+    GRAPH_TABLE          = var.graph_table_name
     ENVIRONMENT          = var.environment
     CORS_ALLOWED_ORIGINS = var.cors_allowed_origins
   }
@@ -504,6 +531,7 @@ module "sprints_lambda" {
 
   environment_variables = {
     NEPTUNE_ENDPOINT     = var.neptune_endpoint
+    GRAPH_TABLE          = var.graph_table_name
     ENVIRONMENT          = var.environment
     CORS_ALLOWED_ORIGINS = var.cors_allowed_origins
   }
@@ -538,6 +566,7 @@ module "requirements_lambda" {
 
   environment_variables = {
     NEPTUNE_ENDPOINT     = var.neptune_endpoint
+    GRAPH_TABLE          = var.graph_table_name
     ENVIRONMENT          = var.environment
     CORS_ALLOWED_ORIGINS = var.cors_allowed_origins
   }
@@ -572,6 +601,7 @@ module "user_stories_lambda" {
 
   environment_variables = {
     NEPTUNE_ENDPOINT     = var.neptune_endpoint
+    GRAPH_TABLE          = var.graph_table_name
     ENVIRONMENT          = var.environment
     CORS_ALLOWED_ORIGINS = var.cors_allowed_origins
   }
@@ -605,6 +635,7 @@ module "tasks_lambda" {
 
   environment_variables = {
     NEPTUNE_ENDPOINT     = var.neptune_endpoint
+    GRAPH_TABLE          = var.graph_table_name
     ENVIRONMENT          = var.environment
     CORS_ALLOWED_ORIGINS = var.cors_allowed_origins
     ARTIFACTS_BUCKET     = var.artifacts_bucket_name
@@ -640,6 +671,7 @@ module "code_files_lambda" {
 
   environment_variables = {
     NEPTUNE_ENDPOINT     = var.neptune_endpoint
+    GRAPH_TABLE          = var.graph_table_name
     ENVIRONMENT          = var.environment
     CORS_ALLOWED_ORIGINS = var.cors_allowed_origins
   }
@@ -674,6 +706,7 @@ module "reviews_lambda" {
 
   environment_variables = {
     NEPTUNE_ENDPOINT     = var.neptune_endpoint
+    GRAPH_TABLE          = var.graph_table_name
     ENVIRONMENT          = var.environment
     CORS_ALLOWED_ORIGINS = var.cors_allowed_origins
   }
@@ -709,6 +742,7 @@ module "questions_lambda" {
 
   environment_variables = {
     NEPTUNE_ENDPOINT      = var.neptune_endpoint
+    GRAPH_TABLE           = var.graph_table_name
     ENVIRONMENT           = var.environment
     AGENT_QUESTIONS_TABLE = var.agent_questions_table_name
     CORS_ALLOWED_ORIGINS  = var.cors_allowed_origins
@@ -743,6 +777,7 @@ module "sprint_graph_lambda" {
 
   environment_variables = {
     NEPTUNE_ENDPOINT     = var.neptune_endpoint
+    GRAPH_TABLE          = var.graph_table_name
     ENVIRONMENT          = var.environment
     CORS_ALLOWED_ORIGINS = var.cors_allowed_origins
   }
@@ -777,6 +812,7 @@ module "general_info_lambda" {
 
   environment_variables = {
     NEPTUNE_ENDPOINT     = var.neptune_endpoint
+    GRAPH_TABLE          = var.graph_table_name
     ENVIRONMENT          = var.environment
     CORS_ALLOWED_ORIGINS = var.cors_allowed_origins
   }
@@ -887,6 +923,7 @@ module "timeline_events_lambda" {
 
   environment_variables = {
     NEPTUNE_ENDPOINT     = var.neptune_endpoint
+    GRAPH_TABLE          = var.graph_table_name
     ENVIRONMENT          = var.environment
     CORS_ALLOWED_ORIGINS = var.cors_allowed_origins
   }
@@ -952,6 +989,7 @@ module "purge_neptune_lambda" {
 
   environment_variables = {
     NEPTUNE_ENDPOINT     = var.neptune_endpoint
+    GRAPH_TABLE          = var.graph_table_name
     ENVIRONMENT          = var.environment
     CORS_ALLOWED_ORIGINS = var.cors_allowed_origins
   }

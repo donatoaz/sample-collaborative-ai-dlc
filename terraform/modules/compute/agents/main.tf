@@ -58,7 +58,10 @@ resource "aws_ecr_lifecycle_policy" "agents" {
 locals {
   agents_source_path = abspath("${path.module}/../../../../lambda")
 
-  path_include = ["agents-ecs/**", "shared/mcp-validator.js"]
+  # shared/graph-ddb.js is vendored into the MCP server image (see Dockerfile),
+  # so it must participate in the image-change hash or edits to the shared graph
+  # client would not retrigger a rebuild.
+  path_include = ["agents-ecs/**", "shared/mcp-validator.js", "shared/graph-ddb.js"]
   path_exclude = ["**/node_modules/**", "**/.git/**"]
 
   agents_files_include = setunion([for f in local.path_include : fileset(local.agents_source_path, f)]...)
@@ -242,6 +245,21 @@ resource "aws_iam_role_policy" "agent_task" {
           var.agent_pool_table_arn != "" ? "${var.agent_pool_table_arn}/index/*" : ""
         ])
       },
+      # Graph store (Phase 1 of the Neptune to DynamoDB migration). Additive: the
+      # MCP graph server keeps its Neptune access; this grants full adjacency-list
+      # CRUD on the graph table and its GSIs so the server can later cut over.
+      {
+        Effect = "Allow"
+        Action = [
+          "dynamodb:GetItem", "dynamodb:BatchGetItem", "dynamodb:PutItem",
+          "dynamodb:BatchWriteItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem",
+          "dynamodb:Query"
+        ]
+        Resource = compact([
+          var.graph_table_arn,
+          var.graph_table_arn != "" ? "${var.graph_table_arn}/index/*" : ""
+        ])
+      },
       {
         Effect   = "Allow"
         Action   = ["logs:CreateLogStream", "logs:PutLogEvents"]
@@ -342,6 +360,7 @@ resource "aws_ecs_task_definition" "agent" {
       { name = "POOL_TABLE", value = var.agent_pool_table_name },
       { name = "POOL_VERSION", value = local.agents_image_tag },
       { name = "NEPTUNE_ENDPOINT", value = var.neptune_endpoint },
+      { name = "GRAPH_TABLE", value = var.graph_table_name },
       { name = "ARTIFACTS_BUCKET", value = var.artifacts_bucket_name },
       { name = "CODE_SNAPSHOTS_BUCKET", value = var.code_snapshots_bucket_name },
       { name = "SUBMIT_QUESTION_LAMBDA", value = var.submit_question_lambda_name },
