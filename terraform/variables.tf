@@ -47,8 +47,9 @@ variable "agent_dispatch_mode" {
   }
 }
 
-variable "agent_runtime_arn" {
-  description = "Bedrock AgentCore agent runtime ARN for InvokeAgentRuntime. Left empty until Phase D provisions the runtime; the dispatcher and IAM tolerate an empty value so plan/validate/apply work pre-Phase-D."
-  type        = string
-  default     = ""
-}
+# NOTE: the root agent_runtime_arn variable (Phase C) was retired in Phase D.
+# The runtime ARN is now sourced directly from the agents module output
+# (module.agents.agent_runtime_arn) — a single source of truth — and passed into
+# the orchestration module. The orchestration module still keeps its own
+# agent_runtime_arn input variable (defaulting to "") so it stays usable in
+# isolation, but the root no longer surfaces it as a tunable input.

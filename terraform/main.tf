@@ -424,12 +424,16 @@ module "orchestration" {
   websocket_api_endpoint           = module.realtime.websocket_api_endpoint
   websocket_execution_arn          = module.realtime.websocket_execution_arn
 
-  # AgentCore dispatch layer (Phase C). agent_runtime_arn stays empty until
-  # Phase D; agent_dispatch_mode defaults to 'ecs' (warm pool unchanged).
+  # AgentCore dispatch layer (Phase C) + runtime resource (Phase D).
+  # agent_dispatch_mode defaults to 'ecs' (warm pool unchanged); the cutover to
+  # 'agentcore' happens in Phase E or via tfvars. The runtime ARN now flows from
+  # the agents module's aws_bedrockagentcore_agent_runtime resource (single
+  # source of truth) into the dispatcher's AGENT_RUNTIME_ARN env +
+  # InvokeAgentRuntime IAM — the root var.agent_runtime_arn is retired (Phase D).
   agent_locks_table_name = module.dynamodb.agent_locks_table_name
   agent_locks_table_arn  = module.dynamodb.agent_locks_table_arn
   agent_dispatch_mode    = var.agent_dispatch_mode
-  agent_runtime_arn      = var.agent_runtime_arn
+  agent_runtime_arn      = module.agents.agent_runtime_arn
 
   tags = {
     Environment = var.environment

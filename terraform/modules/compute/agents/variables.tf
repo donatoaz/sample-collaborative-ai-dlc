@@ -236,3 +236,17 @@ variable "discussion_locks_table_arn" {
   type        = string
   default     = ""
 }
+
+# --- AgentCore Runtime (Phase D) ---
+
+variable "agentcore_max_lifetime_seconds" {
+  description = "Cap on the AgentCore runtime session lifetime (lifecycle_configuration.max_lifetime), in seconds. Defaults to the 8h service ceiling."
+  type        = number
+  default     = 28800
+}
+
+variable "agentcore_idle_timeout_seconds" {
+  description = "AgentCore runtime idle session timeout (lifecycle_configuration.idle_runtime_session_timeout), in seconds — how long an idle session is kept warm before reclamation. The provider requires this whenever lifecycle_configuration is set. Defaults to 15 minutes."
+  type        = number
+  default     = 900
+}

@@ -74,3 +74,33 @@ output "agentcore_ecr_repository_arn" {
   description = "ECR repository ARN for the AgentCore image (used to scope ecr:* IAM permissions in Phase D)"
   value       = aws_ecr_repository.agentcore.arn
 }
+
+# ---------------------------------------------------------------------------
+# AgentCore Runtime (Phase D). The runtime ARN is the single source of truth
+# for the dispatcher's AGENT_RUNTIME_ARN env + InvokeAgentRuntime IAM (wired
+# through terraform/main.tf into the orchestration module).
+# ---------------------------------------------------------------------------
+output "agent_runtime_arn" {
+  description = "ARN of the AgentCore agent runtime (dispatcher InvokeAgentRuntime target)"
+  value       = aws_bedrockagentcore_agent_runtime.agent.agent_runtime_arn
+}
+
+output "agent_runtime_id" {
+  description = "ID of the AgentCore agent runtime"
+  value       = aws_bedrockagentcore_agent_runtime.agent.agent_runtime_id
+}
+
+output "agent_runtime_version" {
+  description = "Version of the AgentCore agent runtime"
+  value       = aws_bedrockagentcore_agent_runtime.agent.agent_runtime_version
+}
+
+output "agentcore_execution_role_arn" {
+  description = "ARN of the AgentCore runtime execution IAM role (mirrors the ECS task role, minus ECS Exec)"
+  value       = aws_iam_role.agentcore_execution.arn
+}
+
+output "agentcore_workload_identity_arn" {
+  description = "Workload identity ARN issued for the AgentCore runtime"
+  value       = aws_bedrockagentcore_agent_runtime.agent.workload_identity_details[0].workload_identity_arn
+}
