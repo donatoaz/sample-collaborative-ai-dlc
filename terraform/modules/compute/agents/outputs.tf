@@ -50,3 +50,27 @@ output "agent_image_tag" {
   description = "Image tag (hash) for the deployed agent image"
   value       = local.agents_image_tag
 }
+
+# ---------------------------------------------------------------------------
+# AgentCore Runtime image (Phase B). Phase D's aws_bedrockagentcore_agent_runtime
+# sets container_configuration.container_uri = this image URI.
+# ---------------------------------------------------------------------------
+output "agentcore_image_uri" {
+  description = "Full ARM64 AgentCore image URI with tag (for the Phase D agent runtime container_uri)"
+  value       = module.agentcore_docker_build.image_uri
+}
+
+output "agentcore_ecr_repository_url" {
+  description = "ECR repository URL for the AgentCore image"
+  value       = aws_ecr_repository.agentcore.repository_url
+}
+
+output "agentcore_ecr_repository_name" {
+  description = "ECR repository name for the AgentCore image"
+  value       = aws_ecr_repository.agentcore.name
+}
+
+output "agentcore_ecr_repository_arn" {
+  description = "ECR repository ARN for the AgentCore image (used to scope ecr:* IAM permissions in Phase D)"
+  value       = aws_ecr_repository.agentcore.arn
+}

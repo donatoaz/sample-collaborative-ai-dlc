@@ -191,13 +191,28 @@ risk, mitigated only if it proves likely — e.g. by committing before pausing.)
    (`/mnt/workspace` on AgentCore). No infra change; unit-tested in isolation.
 2. **Phase B — image.** ARM64 build of the agent bundle for the new entrypoint
    (the CLIs, `uv`, graph MCP server, drivers — same contents, new outer loop).
+   `Dockerfile.agentcore` mirrors the pool `Dockerfile` but runs
+   `agentcore-server.js` on port 8080 (HTTP `/ping` healthcheck) and
+   parameterizes the arch-specific downloads (AWS CLI `aarch64` vs `x86_64`) by
+   `$TARGETARCH`. The server spawns `workspace-runner.js` per `/invocations`,
+   which performs the full per-job lifecycle the pool worker owns — git clone
+   (idempotent on resume: skips the clone + fast-forwards when `/mnt/workspace`
+   already holds the repo from a prior invocation), phase-prompt build, the
+   `acp-client.js` session, then git push — without touching `pool-worker.js`
+   (kept intact until Phase E). Terraform adds an **additive** second ECR repo
+   (`<project>-agentcore-<env>`) + a `docker-build` module instance
+   (`platform = "linux/arm64"`, `docker_file_path = Dockerfile.agentcore`),
+   exposing the built image via the `agentcore_image_uri` output. The amd64 pool
+   image + ECS task def are unchanged.
 3. **Phase C — dispatch.** FIFO queue + dispatcher lambda (new-job + resume
    triggers) + per-sprint lock; rewire `agents` lambda to enqueue instead of
    `RunTask`; rewire `answer-question` to trigger resume.
-4. **Phase D — runtime resource + IAM.** `aws_bedrockagentcore_agent_runtime`
-   (PUBLIC, session storage, HTTP) + execution role mirroring the task role's
-   grants minus ECS Exec, plus `bedrock-agentcore:InvokeAgentRuntime` on the
-   dispatcher.
+4. **Phase D — runtime resource + IAM.** The ONLY remaining infra block is
+   `aws_bedrockagentcore_agent_runtime` (PUBLIC, session storage, HTTP) with
+   `container_configuration.container_uri` set to the Phase B
+   `agentcore_image_uri` output — the ECR repo + ARM64 build already exist. Plus
+   an execution role mirroring the task role's grants minus ECS Exec, and
+   `bedrock-agentcore:InvokeAgentRuntime` on the dispatcher.
 5. **Phase E — cutover + decommission.** Switch dispatch to AgentCore; remove
    the pool worker loop, pool table, and ECS agent module. This also unblocks
    the NAT-removal half of Phase 5 of the graph migration (the agent pool was

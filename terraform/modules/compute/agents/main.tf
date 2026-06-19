@@ -107,6 +107,78 @@ module "agents_docker_build" {
 }
 
 # ---------------------------------------------------------------------------
+# AgentCore Runtime image (Phase B of the ECS-to-AgentCore migration).
+#
+# ADDITIVE: a SECOND ECR repo + docker-build module that build the ARM64
+# AgentCore image from Dockerfile.agentcore. The amd64 pool image + ECS task def
+# above are UNCHANGED. Phase D adds the aws_bedrockagentcore_agent_runtime
+# resource and points its container_uri at module.agentcore_docker_build.image_uri
+# (exposed via the agentcore_image_uri output). The runtime resource is NOT
+# created here.
+# ---------------------------------------------------------------------------
+resource "aws_ecr_repository" "agentcore" {
+  name                 = "${var.project_name}-agentcore-${var.environment}"
+  image_tag_mutability = "MUTABLE"
+  force_delete         = var.environment == "dev"
+
+  image_scanning_configuration {
+    scan_on_push = true
+  }
+
+  tags = var.tags
+}
+
+resource "aws_ecr_lifecycle_policy" "agentcore" {
+  repository = aws_ecr_repository.agentcore.name
+
+  policy = jsonencode({
+    rules = [{
+      rulePriority = 1
+      description  = "Keep only the last 3 images"
+      selection = {
+        tagStatus   = "any"
+        countType   = "imageCountMoreThan"
+        countNumber = 3
+      }
+      action = {
+        type = "expire"
+      }
+    }]
+  })
+}
+
+# The AgentCore image is built from the SAME lambda/ source tree as the pool
+# image (same CLIs, MCP server, drivers, vendored graph-ddb.js), so it shares the
+# source hash + image tag. Its content differs only by Dockerfile.agentcore
+# (entrypoint + arch), and the docker-build module also keys its image on the
+# Dockerfile contents, so an entrypoint change still retriggers a rebuild.
+module "agentcore_docker_build" {
+  source  = "terraform-aws-modules/lambda/aws//modules/docker-build"
+  version = "~> 7.0"
+
+  create_ecr_repo = false
+  ecr_repo        = aws_ecr_repository.agentcore.name
+  ecr_address     = format("%v.dkr.ecr.%v.%v", data.aws_caller_identity.current.account_id, data.aws_region.current.id, local.dns_suffix)
+
+  use_image_tag    = true
+  image_tag        = local.agents_image_tag
+  source_path      = local.agents_source_path
+  docker_file_path = "${local.agents_source_path}/agents-ecs/Dockerfile.agentcore"
+  # AgentCore requires an ARM64 container (see docs/concepts/agent-compute-migration.md).
+  platform = "linux/arm64"
+  # Same BuildKit "default" builder rationale as the pool image above.
+  builder = "default"
+
+  build_args = {
+    IMAGE_TAG = local.agents_image_tag
+  }
+
+  triggers = {
+    dir_sha = local.agents_files_sha
+  }
+}
+
+# ---------------------------------------------------------------------------
 # Agent Settings — SSM Parameters (managed via Admin UI at runtime)
 # ---------------------------------------------------------------------------
 

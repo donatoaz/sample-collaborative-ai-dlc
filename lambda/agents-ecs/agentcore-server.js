@@ -23,26 +23,26 @@
 //                         start the job in the BACKGROUND, and return a small
 //                         200 ack immediately (does NOT block for the whole run).
 //
-// JOB-RUNNER REUSE — WHY WE SPAWN acp-client.js AS A CHILD
+// JOB-RUNNER REUSE — WHY WE SPAWN workspace-runner.js AS A CHILD
 // -----------------------------------------------------------------------------
-// The per-job pipeline (drive the agent CLI over ACP, run the graph MCP server,
-// stream progress over WebSocket, write status to DynamoDB) already lives in
-// acp-client.js and is spawned as a child today by pool-worker.js's
-// runAcpSession(). We reuse that EXACT code path here rather than require()-ing
-// the functions because both acp-client.js and pool-worker.js run main() at
-// import time (they are entrypoints), so they cannot be imported without side
-// effects. Spawning the child with the same EXECUTION_ID/PROJECT_ID/... env
-// contract is the lowest-risk reuse: zero copy-paste of the tested session
-// logic, and the child writes its own AgentOutputs/Sprint/Task status exactly
-// as it does under the pool. The runner is injectable (see createServer) so
-// tests can mock the session without spawning a real CLI.
+// The per-job pipeline is: clone the workspace (setupWorkspace), build the phase
+// prompt, drive the agent CLI over ACP (acp-client.js — graph MCP server,
+// WebSocket progress, DynamoDB status writes), then push the agent's commits.
+// Under the pool, pool-worker.js owns clone+prompt+push and spawns acp-client.js
+// for the session. We package that EXACT sequence as workspace-runner.js (Phase
+// B) and spawn it here as a child rather than require()-ing it, because
+// workspace-runner.js runs its job at import time when invoked as an entrypoint,
+// so it cannot be imported without side effects. The job blob is passed via the
+// JOB_JSON env var; workspace-runner builds the prompt and writes its own
+// AgentOutputs/Sprint/Task status exactly as the pool path does. The runner is
+// injectable (see createServer) so tests can mock the session without spawning a
+// real CLI.
 //
-// SCOPE NOTE (Phase A): this server owns the HTTP contract + the idle/busy
-// state machine + spawning the session. Workspace git-clone (setupWorkspace)
-// and post-run git push currently live in pool-worker.js bound to its module
-// state; wiring those into the AgentCore image is Phase B (image) work. The
-// `job` payload shape and env contract are pinned here so Phase B/C can build
-// on them without re-deriving.
+// SCOPE (Phase B): the Phase A server owned only the HTTP contract + idle/busy
+// state machine + spawning the SESSION (acp-client.js); workspace clone/push and
+// prompt-building were deferred. This server now spawns workspace-runner.js,
+// which makes the AgentCore path functionally complete (clone → prompt →
+// session → push) and idempotent on resume against /mnt/workspace.
 const http = require('http');
 const { spawn } = require('child_process');
 
@@ -52,54 +52,43 @@ const PORT = parseInt(process.env.PORT || '8080', 10);
 const WORKSPACE_DIR = process.env.AGENT_WORKSPACE_DIR || '/workspace';
 // Header carrying the AgentCore runtime session id on POST /invocations.
 const SESSION_ID_HEADER = 'x-amzn-bedrock-agentcore-runtime-session-id';
-// Path to the per-job ACP session (vendored into the image at /opt/acp-client).
-const ACP_CLIENT_PATH = process.env.ACP_CLIENT_PATH || '/opt/acp-client/acp-client.js';
+// Path to the per-job workspace runner (clone → prompt → acp-client → push),
+// vendored into the image at /opt/acp-client.
+const WORKSPACE_RUNNER_PATH =
+  process.env.WORKSPACE_RUNNER_PATH || '/opt/acp-client/workspace-runner.js';
 
 function nowSeconds() {
   return Math.floor(Date.now() / 1000);
 }
 
 // ---------------------------------------------------------------------------
-// Default job runner — spawn acp-client.js as a child with the job env.
+// Default job runner — spawn workspace-runner.js as a child with the job blob.
 //
-// Mirrors pool-worker.js runAcpSession()'s env mapping exactly so the migrated
-// runtime drives the session identically. Resolves on child exit; never
-// rejects (a job failure must not crash the server — see processJob).
+// workspace-runner.js owns the full per-job lifecycle (clone the workspace →
+// build the phase prompt → spawn acp-client.js for the session → push the
+// agent's commits), mirroring pool-worker.js. The job blob is passed as JSON via
+// the JOB_JSON env var (the runner reads it when run as an entrypoint).
+// Resolves on child exit; never rejects (a job failure must not crash the
+// server — see processJob).
 // ---------------------------------------------------------------------------
 function spawnAcpSession(job) {
   return new Promise((resolve) => {
-    const phase = (job.agentType || 'inception').toLowerCase();
     const childEnv = {
       ...process.env,
       AGENT_WORKSPACE_DIR: WORKSPACE_DIR,
-      AGENT_CLI: job.agentCli,
-      EXECUTION_ID: job.executionId,
-      PROJECT_ID: job.projectId,
-      SPRINT_ID: job.sprintId || '',
-      AGENT_TYPE: phase,
-      AGENT_PROMPT: job.prompt || '',
-      TASK_ID: job.taskId || '',
-      BRANCH: job.branch || '',
-      GIT_TOKEN: job.gitToken || '',
-      GIT_REPO: job.gitRepo || '',
-      GIT_REPOS: JSON.stringify(job.gitRepos || []),
-      RUN_NUMBER: String(job.runNumber || 1),
-      AGENT_MODEL: job.agentModel || '',
-      // The session id is made available to the job so the resume path (and the
-      // graph MCP server) can correlate work to the AgentCore session.
+      // The runner reads the entire job blob from JOB_JSON and derives the
+      // child env / prompt itself, so the env contract lives in one place.
+      JOB_JSON: JSON.stringify(job),
+      // The session id is also surfaced directly so the runner / graph MCP
+      // server can correlate work to the AgentCore session on resume.
       AGENTCORE_SESSION_ID: job.sessionId || '',
-      // Discussion-assist context — empty for other phases.
-      DISCUSSION_ID: job.discussionId || '',
-      DISCUSSION_COMMAND: job.command || '',
-      DISCUSSION_REQUESTED_BY: job.requestedBy || '',
-      DISCUSSION_REQUESTED_BY_NAME: job.requestedByName || '',
     };
 
     console.log(
-      `[agentcore] Starting ACP child execution=${job.executionId} cli=${job.agentCli} model=${childEnv.AGENT_MODEL || 'driver-default'} session=${job.sessionId || 'none'}`,
+      `[agentcore] Starting workspace-runner child execution=${job.executionId} cli=${job.agentCli} model=${job.agentModel || 'driver-default'} session=${job.sessionId || 'none'}`,
     );
 
-    const child = spawn('node', [ACP_CLIENT_PATH], {
+    const child = spawn('node', [WORKSPACE_RUNNER_PATH], {
       cwd: WORKSPACE_DIR,
       env: childEnv,
       stdio: 'inherit',
@@ -107,7 +96,7 @@ function spawnAcpSession(job) {
 
     child.on('exit', (code) => resolve({ exitCode: code || 0 }));
     child.on('error', (err) => {
-      console.error('[agentcore] ACP child error:', err.message);
+      console.error('[agentcore] workspace-runner child error:', err.message);
       resolve({ exitCode: 1 });
     });
   });

@@ -1,0 +1,139 @@
+# AgentCore Runtime image (Phase B of the ECS-to-AgentCore migration).
+#
+# Mirrors agents-ecs/Dockerfile (the amd64 ECS pool image) — same CLIs (kiro,
+# claude-agent-acp, opencode), uv + managed Python 3.12, aidlc-rules, the graph
+# MCP server with its vendored graph-ddb.js, the acp-client + drivers, and
+# shared/mcp-validator.js. The DIFFERENCES from the pool image are:
+#
+#   1. ENTRYPOINT runs the AgentCore HTTP server (agentcore-server.js) on port
+#      8080 instead of the pool poll loop (pool-worker.js). The server spawns
+#      workspace-runner.js per /invocations, which does clone → prompt →
+#      acp-client → push (see those files).
+#   2. HEALTHCHECK probes the HTTP /ping endpoint instead of pgrep pool-worker.
+#   3. The image is built for ARM64 (required by AgentCore). The node base image
+#      is multi-arch; the platform is selected at build time by the terraform
+#      docker-build module (platform = "linux/arm64"). All arch-specific binary
+#      downloads below are parameterized by $TARGETARCH (set automatically by
+#      BuildKit) so the build is correct on arm64 — the pool Dockerfile hardcodes
+#      x86_64 URLs, which would break an arm64 build.
+#
+# This image is ADDITIVE: the amd64 pool image + its Dockerfile remain intact and
+# in use until the Phase E cutover.
+FROM public.ecr.aws/docker/library/node:24.15.0-slim@sha256:03eae3ef7e88a9de535496fb488d67e02b9d96a063a8967bae657744ecd513f2
+
+# TARGETARCH is provided automatically by BuildKit (e.g. "arm64" or "amd64").
+# It drives the arch-specific download URLs below so the same Dockerfile builds
+# correctly for either platform; AgentCore requires the arm64 build.
+ARG TARGETARCH
+
+RUN apt-get update -o Acquire::AllowInsecureRepositories=true -o Acquire::AllowDowngradeToInsecureRepositories=true \
+    && apt-get install -y --no-install-recommends --allow-unauthenticated ca-certificates gnupg \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends git curl unzip jq uuid-runtime procps \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install AWS CLI. The installer artifact is arch-specific: x86_64 vs aarch64.
+# Map Docker's TARGETARCH (arm64/amd64) to the AWS CLI arch token (aarch64/x86_64).
+RUN AWSCLI_ARCH="$(case "${TARGETARCH}" in arm64) echo aarch64;; amd64|'') echo x86_64;; *) echo "${TARGETARCH}";; esac)" \
+    && curl "https://awscli.amazonaws.com/awscli-exe-linux-${AWSCLI_ARCH}.zip" -o "awscliv2.zip" \
+    && unzip awscliv2.zip \
+    && ./aws/install \
+    && rm -rf awscliv2.zip aws
+
+# ---------------------------------------------------------------------------
+# Install agent CLIs — all are installed in every image; the active CLI is
+# selected at runtime via the AGENT_CLI environment variable (default: kiro).
+# ---------------------------------------------------------------------------
+
+# Kiro CLI (AWS Kiro — API key authentication)
+# The install script detects the host architecture and fetches the matching
+# (x86_64 / aarch64) binary, so it works on arm64 without changes. Kiro ships
+# multiple binaries under $HOME/.local/bin (kiro-cli launcher plus
+# kiro-cli-chat and kiro-cli-term that it spawns at runtime). Copy the whole
+# bin directory so the image does not break silently if Kiro adds a new
+# companion binary in a future release.
+RUN curl -fsSL https://cli.kiro.dev/install | bash \
+    && mkdir -p /opt/kiro \
+    && cp -a /root/.local/bin /opt/kiro/bin \
+    && ln -sf /opt/kiro/bin/kiro-cli /usr/local/bin/kiro-cli \
+    && rm -rf /root/.local
+
+# Claude Agent ACP — ACP adapter for Claude Agent SDK (Anthropic/Bedrock auth).
+# Pure npm package — arch-independent.
+RUN npm install -g @zed-industries/claude-agent-acp
+
+# OpenCode CLI (OpenCode — AWS Bedrock authentication). Pure npm — arch-independent.
+RUN npm install -g opencode-ai
+
+# uv + managed Python 3.12 (Astral) — required for Python-based MCP servers.
+# The uv install script detects the host architecture (x86_64 / aarch64) and
+# fetches the matching build, so it works on arm64 without changes.
+ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python
+RUN curl -LsSf https://astral.sh/uv/install.sh | sh \
+    && mv /root/.local/bin/uv /root/.local/bin/uvx /usr/local/bin/ \
+    && rm -rf /root/.local \
+    && mkdir -p "$UV_PYTHON_INSTALL_DIR" \
+    && uv python install 3.12 \
+    && ln -sf "$(uv python find 3.12)" /usr/local/bin/python \
+    && ln -sf "$(uv python find 3.12)" /usr/local/bin/python3 \
+    && chmod -R a+rX "$UV_PYTHON_INSTALL_DIR"
+
+# Embed AI-DLC workflow rules
+COPY agents-ecs/aidlc-rules /opt/aidlc-rules
+
+# Install MCP server
+# graph-ddb.js is the DynamoDB graph client. The image cannot see lambda/shared
+# at runtime, so a copy is vendored as a sibling of the server (mirrors the existing
+# whitelist-inlining convention); index.js requires it via ./graph-ddb. The vendored
+# copy is kept byte-identical to lambda/shared/graph-ddb.js by a drift-guard test
+# (mcp-server-graph-packaging.test.js). Its only deps (@aws-sdk/client-dynamodb,
+# @aws-sdk/lib-dynamodb) are already in package.json.
+COPY agents-ecs/mcp-server-graph/package.json agents-ecs/mcp-server-graph/index.js agents-ecs/mcp-server-graph/merge-task-branches.js agents-ecs/mcp-server-graph/create-repo-prs.js agents-ecs/mcp-server-graph/graph-ddb.js /opt/mcp-server-graph/
+RUN cd /opt/mcp-server-graph && npm install --production
+
+# Install ACP client (includes drivers)
+COPY agents-ecs/package.json /opt/acp-client/package.json
+RUN cd /opt/acp-client && npm install --production
+
+ARG IMAGE_TAG=latest
+ENV IMAGE_TAG=${IMAGE_TAG}
+
+# acp-client.js, pool-worker.js, and workspace-runner.js also use the DynamoDB
+# graph client, so a second copy of graph-ddb.js is vendored as their sibling
+# (mirrors the mcp-server-graph copy above). Both vendored copies are kept
+# byte-identical to lambda/shared/graph-ddb.js by the drift-guard test
+# (mcp-server-graph-packaging.test.js).
+#
+# This image runs the AgentCore entrypoint, so it additionally COPYs
+# agentcore-server.js (the HTTP server) and workspace-runner.js (the per-job
+# clone → prompt → acp-client → push wrapper the server spawns). pool-worker.js
+# is NOT needed by the AgentCore path, but is copied anyway to keep this image's
+# COPY surface identical to the pool image (the packaging drift-guard test
+# validates the same local-module set against both Dockerfiles).
+COPY agents-ecs/acp-client.js agents-ecs/pool-worker.js agents-ecs/agentcore-server.js agents-ecs/workspace-runner.js agents-ecs/branch-cleanup.js agents-ecs/construction-orchestrator-prompt.js agents-ecs/graph-ddb.js /opt/acp-client/
+COPY agents-ecs/drivers/ /opt/acp-client/drivers/
+COPY shared/mcp-validator.js /opt/shared/mcp-validator.js
+
+RUN mkdir -p /workspace \
+    && chown -R node:node /workspace /opt/aidlc-rules /opt/mcp-server-graph /opt/acp-client /opt/kiro
+
+WORKDIR /workspace
+
+USER node
+ENV HOME=/home/node \
+    PATH=/opt/kiro/bin:/usr/local/bin:/usr/bin:/bin \
+    UV_PYTHON_INSTALL_DIR=/opt/uv-python
+
+# AgentCore container contract: HTTP server on 0.0.0.0:8080.
+EXPOSE 8080
+
+# Health/liveness reflects the HTTP server (GET /ping) rather than a long-running
+# process. -f makes curl fail the check on a non-2xx status.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+  CMD curl -f http://localhost:8080/ping > /dev/null || exit 1
+
+# Run the AgentCore HTTP entrypoint (POST /invocations + GET /ping). No
+# entrypoint.sh shim — the server itself probes/authenticates CLIs lazily via
+# workspace-runner → acp-client, and AgentCore expects the container's main
+# process to be the HTTP server.
+ENTRYPOINT ["node", "/opt/acp-client/agentcore-server.js"]
