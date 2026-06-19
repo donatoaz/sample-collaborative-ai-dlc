@@ -12,7 +12,9 @@ a human decision is needed before the remaining phases proceed.
 
 ## D1 — AgentCore async invocation and maximum session duration
 
-**Status:** Open
+**Status:** Decided (2026-06-19). Async fire-and-forget invoke; 8-hour runtime
+ceiling is ample; per-sprint serialization via FIFO `MessageGroupId=sprintId` +
+a dispatch lock.
 
 ### Summary
 
@@ -45,11 +47,39 @@ fire-and-forget cleanly.
 
 None to users; this is internal to the agent runtime.
 
-### Open questions
+### Resolution
 
-Confirm against current AgentCore docs/limits: async invoke support, max
-session duration, and behaviour when a session is invoked while a prior
-invocation on the same `runtimeSessionId` is still running.
+Confirmed (2026-06-19):
+
+- **Async invoke:** yes. The dispatcher Lambda calls `InvokeAgentRuntime`
+  asynchronously, returns immediately, and the run streams progress out-of-band
+  (EventBridge → WebSocket, as today). No need for the Step Functions /
+  `waitForTaskToken` alternative.
+- **Max duration:** AgentCore runs for **up to 8 hours** — far beyond the worst
+  case (~45-minute construction runs), so the run model is unchanged. The
+  45-minute stale timeout becomes a soft progress signal, not a hard cap.
+- **Concurrent invocation on the same session:** handled by design, not relied
+  on from the queue alone. The **resume** path is safe because the agent has
+  already torn down when it asked its question — nothing is running when the
+  answer re-invokes the session. For the remaining overlap risk (a second job
+  for the same sprint, or a duplicate SQS delivery, dispatching while an agent
+  is still running detached), FIFO `MessageGroupId = sprintId` serializes
+  *dispatch* but NOT the detached runtime (we delete the message the moment we
+  fire the async invoke). So the dispatcher takes a **per-sprint dispatch lock**:
+  a DynamoDB conditional write (`status = running` for the sprint) before
+  invoking; if the sprint is already running, the message is returned as a batch
+  failure (SQS redelivers with backoff) rather than dispatched; the agent's
+  completion/teardown path clears the lock to release the next job. This makes
+  "one agent per sprint at a time" an actual guarantee.
+
+### Implementation notes (for WS1 build)
+
+- Dispatcher has two triggers: new-job (FIFO queue) and answer-submitted
+  (resume) — both call `InvokeAgentRuntime` with `runtimeSessionId` keyed off
+  the sprint/execution.
+- The per-sprint lock item and the existing AgentRun/Sprint status writes should
+  be reconciled (the lock can ride on the Sprint node's `current_agent_status`
+  or a dedicated lock table — decide at build time).
 
 ## D2 — Managed session storage is in Preview
 
