@@ -37,3 +37,25 @@ output "create_pr_lambda_name" {
   description = "Name of the create PR Lambda"
   value       = module.create_pr_lambda.lambda_function_name
 }
+
+# --- AgentCore dispatch layer (Phase C) ---
+
+output "agent_jobs_queue_url" {
+  description = "URL of the FIFO agent jobs queue (producer: agents lambda)"
+  value       = aws_sqs_queue.agent_jobs.url
+}
+
+output "agent_jobs_queue_arn" {
+  description = "ARN of the FIFO agent jobs queue"
+  value       = aws_sqs_queue.agent_jobs.arn
+}
+
+output "agent_dispatcher_lambda_name" {
+  description = "Name of the agent-dispatcher Lambda"
+  value       = module.agent_dispatcher_lambda.lambda_function_name
+}
+
+output "agent_dispatcher_lambda_arn" {
+  description = "ARN of the agent-dispatcher Lambda"
+  value       = module.agent_dispatcher_lambda.lambda_function_arn
+}

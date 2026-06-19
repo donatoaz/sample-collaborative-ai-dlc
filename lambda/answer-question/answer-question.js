@@ -1,10 +1,21 @@
 const { DynamoDBClient } = require('@aws-sdk/client-dynamodb');
 const { DynamoDBDocumentClient, UpdateCommand, GetCommand } = require('@aws-sdk/lib-dynamodb');
 const { SFNClient, SendTaskSuccessCommand } = require('@aws-sdk/client-sfn');
+const { LambdaClient, InvokeCommand } = require('@aws-sdk/client-lambda');
 const { updateNode } = require('./shared/graph-ddb');
 
 const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({}));
 const sfn = new SFNClient({});
+const lambda = new LambdaClient({});
+
+// Dispatch mode — when 'agentcore' (Phase C of the ECS -> AgentCore migration,
+// see docs/concepts/agent-compute-migration.md) the agent that asked the
+// question has already torn down, so recording the answer must actively trigger
+// the dispatcher to resume the sprint's AgentCore session. When 'ecs' (default)
+// the blocked pool worker picks up the answer by polling, so this lambda does
+// not invoke anything new — behavior is unchanged.
+const AGENT_DISPATCH_MODE = process.env.AGENT_DISPATCH_MODE || 'ecs';
+const AGENT_DISPATCHER_LAMBDA_NAME = process.env.AGENT_DISPATCHER_LAMBDA_NAME || '';
 
 exports.handler = async (event) => {
   const { questionId, structuredAnswer, answeredBy } = JSON.parse(event.body || event);
@@ -52,6 +63,35 @@ exports.handler = async (event) => {
       });
     } catch (e) {
       console.error('Failed to update Sprint status:', e.message);
+    }
+  }
+
+  // AgentCore resume trigger (Phase C): the asking agent has exited, so invoke
+  // the dispatcher asynchronously (InvocationType:'Event') to re-invoke the
+  // sprint's AgentCore session on the same runtimeSessionId. ECS mode skips this
+  // (the pool worker resumes by polling QUESTIONS_TABLE).
+  if (
+    AGENT_DISPATCH_MODE === 'agentcore' &&
+    AGENT_DISPATCHER_LAMBDA_NAME &&
+    question.Item.sprintId
+  ) {
+    try {
+      await lambda.send(
+        new InvokeCommand({
+          FunctionName: AGENT_DISPATCHER_LAMBDA_NAME,
+          InvocationType: 'Event',
+          Payload: Buffer.from(
+            JSON.stringify({
+              resume: true,
+              sprintId: question.Item.sprintId,
+              executionId: question.Item.executionId || '',
+              questionId,
+            }),
+          ),
+        }),
+      );
+    } catch (e) {
+      console.error('Failed to trigger agent-dispatcher resume:', e.message);
     }
   }
 

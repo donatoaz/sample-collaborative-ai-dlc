@@ -1,0 +1,18 @@
+{
+  "name": "agent-dispatcher",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "vitest run --project=agent-dispatcher",
+    "test:watch": "vitest --project=agent-dispatcher",
+    "build": "esbuild index.js --bundle --platform=node --target=node24 --format=esm --external:@aws-sdk/* --banner:js=\"import{createRequire}from'node:module';const require=createRequire(import.meta.url);\" --outfile=.build/index.mjs",
+    "lint": "oxlint .",
+    "format": "oxfmt .",
+    "format:check": "oxfmt --check ."
+  },
+  "dependencies": {
+    "@aws-sdk/client-bedrock-agentcore": "^3.1066.0",
+    "@aws-sdk/client-dynamodb": "^3.1066.0",
+    "@aws-sdk/lib-dynamodb": "^3.1066.0"
+  }
+}

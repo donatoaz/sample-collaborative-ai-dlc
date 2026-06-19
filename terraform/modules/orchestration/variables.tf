@@ -99,6 +99,36 @@ variable "agent_outputs_table_arn" {
   type        = string
 }
 
+# --- AgentCore dispatch layer (Phase C) ---
+
+variable "agent_locks_table_name" {
+  description = "DynamoDB per-sprint dispatch lock table name"
+  type        = string
+}
+
+variable "agent_locks_table_arn" {
+  description = "DynamoDB per-sprint dispatch lock table ARN"
+  type        = string
+}
+
+variable "agent_dispatch_mode" {
+  description = "Agent dispatch mode: 'ecs' (warm pool, default) or 'agentcore' (FIFO queue + dispatcher + AgentCore runtime)"
+  type        = string
+  default     = "ecs"
+}
+
+variable "agent_runtime_arn" {
+  description = "Bedrock AgentCore agent runtime ARN for InvokeAgentRuntime. Empty until Phase D provisions the runtime; the dispatcher tolerates an empty value."
+  type        = string
+  default     = ""
+}
+
+variable "agent_lock_ttl_seconds" {
+  description = "TTL (seconds) on the per-sprint dispatch lock; defaults to 8h to match the AgentCore max run, after which a stale lock can be taken over."
+  type        = number
+  default     = 28800
+}
+
 variable "tags" {
   description = "Tags to apply to resources"
   type        = map(string)

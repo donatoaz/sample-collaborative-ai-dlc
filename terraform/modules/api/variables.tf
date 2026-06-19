@@ -267,3 +267,23 @@ variable "websocket_api_endpoint_https" {
   type        = string
   default     = ""
 }
+
+# --- AgentCore dispatch layer (Phase C) ---
+
+variable "agent_dispatch_mode" {
+  description = "Agent dispatch mode wired into the agents lambda: 'ecs' (warm pool, default) or 'agentcore' (enqueue to FIFO jobs queue)"
+  type        = string
+  default     = "ecs"
+}
+
+variable "agent_jobs_queue_url" {
+  description = "URL of the FIFO agent jobs queue the agents lambda enqueues to in agentcore mode"
+  type        = string
+  default     = ""
+}
+
+variable "agent_jobs_queue_arn" {
+  description = "ARN of the FIFO agent jobs queue (for the agents-orchestrator role's sqs:SendMessage grant)"
+  type        = string
+  default     = ""
+}

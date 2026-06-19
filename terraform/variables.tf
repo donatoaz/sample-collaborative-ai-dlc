@@ -33,3 +33,22 @@ variable "git_author_email" {
   type        = string
   default     = "ai-dlc@example.com"
 }
+
+# --- AgentCore dispatch layer (Phase C of the ECS -> AgentCore migration) ---
+
+variable "agent_dispatch_mode" {
+  description = "Agent dispatch mode: 'ecs' (warm pool, default) keeps the existing path byte-for-byte; 'agentcore' routes new jobs through the FIFO queue + dispatcher + AgentCore runtime."
+  type        = string
+  default     = "ecs"
+
+  validation {
+    condition     = contains(["ecs", "agentcore"], var.agent_dispatch_mode)
+    error_message = "agent_dispatch_mode must be 'ecs' or 'agentcore'."
+  }
+}
+
+variable "agent_runtime_arn" {
+  description = "Bedrock AgentCore agent runtime ARN for InvokeAgentRuntime. Left empty until Phase D provisions the runtime; the dispatcher and IAM tolerate an empty value so plan/validate/apply work pre-Phase-D."
+  type        = string
+  default     = ""
+}

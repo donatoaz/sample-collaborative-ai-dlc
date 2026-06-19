@@ -16,6 +16,7 @@ const {
   ScanCommand,
 } = require('@aws-sdk/lib-dynamodb');
 const { SSMClient, GetParametersCommand, PutParameterCommand } = require('@aws-sdk/client-ssm');
+const { SQSClient, SendMessageCommand } = require('@aws-sdk/client-sqs');
 const {
   getNode,
   listNodes,
@@ -40,6 +41,16 @@ const { normalizeCliModels, parseCliModels } = require('./shared/cli-models');
 const ecs = new ECSClient({});
 const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({}));
 const ssm = new SSMClient({ region: process.env.AWS_REGION || 'us-east-1' });
+const sqs = new SQSClient({});
+
+// Dispatch mode — gates the ECS warm pool path vs. the AgentCore queue path
+// (Phase C of the ECS -> AgentCore migration, see
+// docs/concepts/agent-compute-migration.md). Default 'ecs' keeps the existing
+// pool path byte-for-byte unchanged until the Phase E cutover. When 'agentcore',
+// new jobs are enqueued onto the FIFO jobs queue and dispatched by the
+// agent-dispatcher lambda instead of RunTask / the warm pool.
+const AGENT_DISPATCH_MODE = process.env.AGENT_DISPATCH_MODE || 'ecs';
+const AGENT_JOBS_QUEUE_URL = process.env.AGENT_JOBS_QUEUE_URL || '';
 
 const POOL_TABLE = process.env.POOL_TABLE || '';
 const POOL_SIZE = parseInt(process.env.POOL_SIZE || '5', 10);
@@ -67,6 +78,24 @@ const RUNTIME_MODEL_OVERRIDE = {
 // ---------------------------------------------------------------------------
 
 const { isSafeRepo, isSafeRef } = require('./shared/repo-validation');
+
+// --- AgentCore dispatch (Phase C) ---
+
+// Enqueue a job onto the FIFO jobs queue for the agent-dispatcher lambda.
+// MessageGroupId = sprintId serializes dispatch per sprint; MessageDeduplicationId
+// = executionId makes the send idempotent (executionId is unique per request),
+// so content-based dedup is disabled on the queue. Used only when
+// AGENT_DISPATCH_MODE=agentcore; the ECS pool path never calls this.
+async function enqueueJob(job) {
+  await sqs.send(
+    new SendMessageCommand({
+      QueueUrl: AGENT_JOBS_QUEUE_URL,
+      MessageBody: JSON.stringify(job),
+      MessageGroupId: job.sprintId,
+      MessageDeduplicationId: job.executionId,
+    }),
+  );
+}
 
 // --- Task Pool Logic ---
 
@@ -875,83 +904,102 @@ exports.handler = async (event) => {
         requestedByName: input.requestedByName || '',
       };
 
-      // Cleanup stale workers before looking for idle ones
-      await cleanupStaleWorkers().catch((e) =>
-        console.error('cleanupStaleWorkers error:', e.message),
-      );
-
-      // Try to assign to an idle worker — retry multiple candidates to handle
-      // race conditions where another job grabs the same worker concurrently.
-      const idleWorkers = await findIdleWorkers(job.agentCli);
+      // Dispatch the job. Two paths gated by AGENT_DISPATCH_MODE:
+      //   - 'agentcore': enqueue onto the FIFO jobs queue; the agent-dispatcher
+      //     lambda acquires the per-sprint lock and InvokeAgentRuntime. No pool.
+      //   - 'ecs' (default): the existing warm-pool path below, byte-for-byte
+      //     unchanged. Kept intact until the Phase E cutover.
+      // The status/graph writes after this block are identical for both paths;
+      // for the agentcore path taskArn is the executionId (there is no ECS task
+      // ARN), which the status reads handle (executionId is the source of truth).
       let taskArn;
-      for (const idle of idleWorkers) {
-        try {
-          await assignJobToWorker(idle.workerId, job);
-          taskArn = idle.taskArn || idle.workerId;
-          break;
-        } catch {
-          // ConditionalCheckFailed — another request grabbed this worker, try next
-          console.log(
-            `[agents] Worker ${idle.workerId} assignment failed (likely race), trying next`,
-          );
-        }
-      }
-      if (!taskArn) {
-        if (POOL_TABLE) {
-          const allWorkers = await ddb.send(new ScanCommand({ TableName: POOL_TABLE }));
-          const items = allWorkers.Items || [];
+      if (AGENT_DISPATCH_MODE === 'agentcore') {
+        // AgentCore path: enqueue the (identical) job blob onto the FIFO jobs
+        // queue and skip the pool machinery entirely. There is no ECS task ARN,
+        // so the executionId stands in as the execution pointer for the status
+        // writes below (the status reads already treat executionId as the source
+        // of truth via AGENT_OUTPUTS_TABLE).
+        await enqueueJob(job);
+        taskArn = executionId;
+      } else {
+        // ---- ECS warm-pool path (default; unchanged until Phase E cutover) ----
+        // Cleanup stale workers before looking for idle ones
+        await cleanupStaleWorkers().catch((e) =>
+          console.error('cleanupStaleWorkers error:', e.message),
+        );
 
-          // Before launching a fresh worker, check whether any *existing* worker
-          // has already tried and failed to authenticate this CLI. If so, a new
-          // worker running the same image will fail the same way — fail fast and
-          // surface the real reason instead of making the user wait 45 minutes
-          // for the stale timeout.
-          if (userId !== 'system' && userId !== 'orchestrator') {
-            // Only look at workers on the current pool version; older versions
-            // may have had different CLIs installed or different credentials.
-            const currentVersion = items.filter((w) => w.version === POOL_VERSION);
-            const anyAdvertising = currentVersion.some((w) =>
-              (w.availableClis || []).includes(job.agentCli),
+        // Try to assign to an idle worker — retry multiple candidates to handle
+        // race conditions where another job grabs the same worker concurrently.
+        const idleWorkers = await findIdleWorkers(job.agentCli);
+        for (const idle of idleWorkers) {
+          try {
+            await assignJobToWorker(idle.workerId, job);
+            taskArn = idle.taskArn || idle.workerId;
+            break;
+          } catch {
+            // ConditionalCheckFailed — another request grabbed this worker, try next
+            console.log(
+              `[agents] Worker ${idle.workerId} assignment failed (likely race), trying next`,
             );
-            if (currentVersion.length > 0 && !anyAdvertising) {
-              // Pick the first reported auth error for this CLI.
-              const reported = currentVersion
-                .map((w) => w.cliAuthErrors?.[job.agentCli])
-                .find(Boolean);
-              if (reported) {
-                return response(400, {
-                  error: 'cli_unavailable',
-                  cli: job.agentCli,
-                  message: `${humanCliName(job.agentCli)} failed to authenticate on every worker: ${reported}`,
-                  actionHref: '/admin#agent-settings',
-                  actionLabel: 'Open Agent Settings',
-                });
+          }
+        }
+        if (!taskArn) {
+          if (POOL_TABLE) {
+            const allWorkers = await ddb.send(new ScanCommand({ TableName: POOL_TABLE }));
+            const items = allWorkers.Items || [];
+
+            // Before launching a fresh worker, check whether any *existing* worker
+            // has already tried and failed to authenticate this CLI. If so, a new
+            // worker running the same image will fail the same way — fail fast and
+            // surface the real reason instead of making the user wait 45 minutes
+            // for the stale timeout.
+            if (userId !== 'system' && userId !== 'orchestrator') {
+              // Only look at workers on the current pool version; older versions
+              // may have had different CLIs installed or different credentials.
+              const currentVersion = items.filter((w) => w.version === POOL_VERSION);
+              const anyAdvertising = currentVersion.some((w) =>
+                (w.availableClis || []).includes(job.agentCli),
+              );
+              if (currentVersion.length > 0 && !anyAdvertising) {
+                // Pick the first reported auth error for this CLI.
+                const reported = currentVersion
+                  .map((w) => w.cliAuthErrors?.[job.agentCli])
+                  .find(Boolean);
+                if (reported) {
+                  return response(400, {
+                    error: 'cli_unavailable',
+                    cli: job.agentCli,
+                    message: `${humanCliName(job.agentCli)} failed to authenticate on every worker: ${reported}`,
+                    actionHref: '/admin#agent-settings',
+                    actionLabel: 'Open Agent Settings',
+                  });
+                }
               }
             }
-          }
 
-          // Check pool cap before launching a new worker (reuse the scan above)
-          if (items.length >= MAX_POOL_WORKERS) {
-            return response(503, {
-              error: 'Agent pool at capacity',
-              message: `Maximum ${MAX_POOL_WORKERS} workers reached. Please try again shortly.`,
-            });
+            // Check pool cap before launching a new worker (reuse the scan above)
+            if (items.length >= MAX_POOL_WORKERS) {
+              return response(503, {
+                error: 'Agent pool at capacity',
+                message: `Maximum ${MAX_POOL_WORKERS} workers reached. Please try again shortly.`,
+              });
+            }
           }
+          const wid = `worker-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+          const arn = await launchPoolWorker(wid);
+          await ddb.send(
+            new UpdateCommand({
+              TableName: POOL_TABLE,
+              Key: { workerId: wid },
+              UpdateExpression: 'SET #s = :s, job = :j',
+              ExpressionAttributeNames: { '#s': 'status' },
+              ExpressionAttributeValues: { ':s': 'assigned', ':j': job },
+            }),
+          );
+          taskArn = arn;
         }
-        const wid = `worker-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-        const arn = await launchPoolWorker(wid);
-        await ddb.send(
-          new UpdateCommand({
-            TableName: POOL_TABLE,
-            Key: { workerId: wid },
-            UpdateExpression: 'SET #s = :s, job = :j',
-            ExpressionAttributeNames: { '#s': 'status' },
-            ExpressionAttributeValues: { ':s': 'assigned', ':j': job },
-          }),
-        );
-        taskArn = arn;
+        ensurePoolSize().catch(() => {});
       }
-      ensurePoolSize().catch(() => {});
 
       try {
         // Store execution info on Task node for sub-agents

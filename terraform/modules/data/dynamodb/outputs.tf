@@ -79,6 +79,16 @@ output "graph_table_arn" {
   value       = aws_dynamodb_table.graph.arn
 }
 
+output "agent_locks_table_name" {
+  description = "Name of the per-sprint agent dispatch lock table"
+  value       = aws_dynamodb_table.agent_locks.name
+}
+
+output "agent_locks_table_arn" {
+  description = "ARN of the per-sprint agent dispatch lock table"
+  value       = aws_dynamodb_table.agent_locks.arn
+}
+
 output "discussion_locks_table_name" {
   value = aws_dynamodb_table.discussion_locks.name
 }

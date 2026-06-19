@@ -186,6 +186,12 @@ variable "agent_execution_role_arn" {
   type        = string
   default     = ""
 }
+
+variable "agent_jobs_queue_arn" {
+  description = "ARN of the FIFO agent jobs queue. Grants the agents-orchestrator role sqs:SendMessage so it can enqueue jobs in agentcore mode (Phase C). Empty = no grant."
+  type        = string
+  default     = ""
+}
 variable "realtime_doc_secret_param_arn" {
   description = "SSM parameter ARN of the realtime doc-token secret (discussions lambda reads it to sign scope tokens)"
   type        = string

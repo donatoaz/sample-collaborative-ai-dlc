@@ -59,6 +59,14 @@ resource "aws_iam_role_policy" "answer_lambda" {
         Effect   = "Allow"
         Action   = ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"]
         Resource = aws_sqs_queue.agent_answers.arn
+      },
+      # AgentCore resume (Phase C): when AGENT_DISPATCH_MODE=agentcore, this
+      # lambda async-invokes the dispatcher to resume the sprint's AgentCore
+      # session after an answer is recorded. Scoped to the dispatcher function.
+      {
+        Effect   = "Allow"
+        Action   = ["lambda:InvokeFunction"]
+        Resource = module.agent_dispatcher_lambda.lambda_function_arn
       }
     ]
   })
@@ -89,6 +97,11 @@ module "answer_question_lambda" {
   environment_variables = {
     QUESTIONS_TABLE = var.agent_questions_table_name
     GRAPH_TABLE     = var.graph_table_name
+    # AgentCore resume trigger (Phase C). Default mode 'ecs' makes the resume
+    # invoke a no-op (the pool worker resumes by polling), so behavior is
+    # unchanged until the flag is flipped.
+    AGENT_DISPATCH_MODE          = var.agent_dispatch_mode
+    AGENT_DISPATCHER_LAMBDA_NAME = module.agent_dispatcher_lambda.lambda_function_name
   }
 
   tags = var.tags

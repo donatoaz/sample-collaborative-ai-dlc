@@ -270,6 +270,33 @@ resource "aws_dynamodb_table" "agent_pool" {
   tags = var.tags
 }
 
+# Per-sprint dispatch lock for the AgentCore path (Phase C of the ECS ->
+# AgentCore migration, see docs/concepts/agent-compute-migration.md). The
+# agent-dispatcher lambda does a conditional write keyed by sprintId before
+# InvokeAgentRuntime, so at most one agent dispatches per sprint at a time. The
+# `ttl` attribute self-heals a missed release: once it expires the lock is
+# treated as stale and can be taken over. Release is the agent's responsibility
+# (clears the item on completion) — a later-phase wiring point.
+resource "aws_dynamodb_table" "agent_locks" {
+  name           = "${var.project_name}-agent-locks-${var.environment}"
+  billing_mode   = local.billing_mode
+  hash_key       = "sprintId"
+  read_capacity  = local.read_capacity
+  write_capacity = local.write_capacity
+
+  attribute {
+    name = "sprintId"
+    type = "S"
+  }
+
+  ttl {
+    attribute_name = "ttl"
+    enabled        = true
+  }
+
+  tags = var.tags
+}
+
 # Discussions feature: one table, three record kinds —
 # assist locks (`assist:{discussionId}`), creation guards
 # (`create:{sprintId}:{entityType}:{entityId}`), and stateful message guards

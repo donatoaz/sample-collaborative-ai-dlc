@@ -45,6 +45,10 @@ module "agents_lambda" {
     # event to sprint-channel WS connections.
     CONNECTIONS_TABLE  = var.connections_table_name
     WEBSOCKET_ENDPOINT = var.websocket_api_endpoint_https
+    # AgentCore dispatch (Phase C). Default 'ecs' keeps the warm-pool path; when
+    # 'agentcore' the producer enqueues jobs onto the FIFO queue instead.
+    AGENT_DISPATCH_MODE  = var.agent_dispatch_mode
+    AGENT_JOBS_QUEUE_URL = var.agent_jobs_queue_url
   }
 }
 

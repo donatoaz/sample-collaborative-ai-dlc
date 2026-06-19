@@ -311,7 +311,7 @@ resource "aws_iam_role_policy" "agents_orchestrator" {
   role = aws_iam_role.agents_orchestrator.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [
+    Statement = concat([
       local.neptune_statement,
       {
         Effect = "Allow"
@@ -374,7 +374,18 @@ resource "aws_iam_role_policy" "agents_orchestrator" {
           }
         }
       }
-    ]
+      ],
+      # AgentCore dispatch (Phase C): enqueue jobs onto the FIFO jobs queue when
+      # AGENT_DISPATCH_MODE=agentcore. Emitted only when the queue ARN is wired,
+      # so the grant stays least-privilege and absent in pure-ECS deployments.
+      var.agent_jobs_queue_arn != "" ? [
+        {
+          Effect   = "Allow"
+          Action   = ["sqs:SendMessage"]
+          Resource = var.agent_jobs_queue_arn
+        }
+      ] : [],
+    )
   })
 }
 

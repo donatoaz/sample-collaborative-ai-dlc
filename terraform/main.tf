@@ -202,6 +202,10 @@ module "lambda" {
   agent_task_definition_family_arn = module.agents.agent_task_definition_family_arn
   agent_task_role_arn              = module.agents.agent_task_role_arn
   agent_execution_role_arn         = module.agents.agent_execution_role_arn
+
+  # AgentCore dispatch (Phase C): grant the agents-orchestrator role
+  # sqs:SendMessage on the FIFO jobs queue so it can enqueue in agentcore mode.
+  agent_jobs_queue_arn = module.orchestration.agent_jobs_queue_arn
 }
 
 # API Gateway
@@ -265,6 +269,11 @@ module "api" {
   # (the client-event allowlist is empty).
   connections_table_name       = module.dynamodb.connections_table_name
   websocket_api_endpoint_https = replace(module.realtime.websocket_api_endpoint, "wss://", "https://")
+
+  # AgentCore dispatch (Phase C): wire the flag + queue URL into the agents
+  # lambda so it can enqueue jobs in agentcore mode (default 'ecs' = no change).
+  agent_dispatch_mode  = var.agent_dispatch_mode
+  agent_jobs_queue_url = module.orchestration.agent_jobs_queue_url
 }
 
 # Real-time (WebSocket)
@@ -414,6 +423,13 @@ module "orchestration" {
   connections_table_arn            = module.dynamodb.connections_table_arn
   websocket_api_endpoint           = module.realtime.websocket_api_endpoint
   websocket_execution_arn          = module.realtime.websocket_execution_arn
+
+  # AgentCore dispatch layer (Phase C). agent_runtime_arn stays empty until
+  # Phase D; agent_dispatch_mode defaults to 'ecs' (warm pool unchanged).
+  agent_locks_table_name = module.dynamodb.agent_locks_table_name
+  agent_locks_table_arn  = module.dynamodb.agent_locks_table_arn
+  agent_dispatch_mode    = var.agent_dispatch_mode
+  agent_runtime_arn      = var.agent_runtime_arn
 
   tags = {
     Environment = var.environment
