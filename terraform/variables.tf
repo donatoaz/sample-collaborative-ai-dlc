@@ -34,16 +34,19 @@ variable "git_author_email" {
   default     = "ai-dlc@example.com"
 }
 
-# --- AgentCore dispatch layer (Phase C of the ECS -> AgentCore migration) ---
-
+# --- AgentCore dispatch layer ---
+#
+# The ECS warm pool was decommissioned in Phase E, so 'agentcore' is now the only
+# dispatch mode. The variable is retained because the answer-question lambda still
+# gates its resume trigger on AGENT_DISPATCH_MODE (=='agentcore').
 variable "agent_dispatch_mode" {
-  description = "Agent dispatch mode: 'ecs' (warm pool, default) keeps the existing path byte-for-byte; 'agentcore' routes new jobs through the FIFO queue + dispatcher + AgentCore runtime."
+  description = "Agent dispatch mode. Only 'agentcore' is supported now (the ECS warm pool was removed in Phase E)."
   type        = string
-  default     = "ecs"
+  default     = "agentcore"
 
   validation {
-    condition     = contains(["ecs", "agentcore"], var.agent_dispatch_mode)
-    error_message = "agent_dispatch_mode must be 'ecs' or 'agentcore'."
+    condition     = var.agent_dispatch_mode == "agentcore"
+    error_message = "agent_dispatch_mode must be 'agentcore' (the ECS warm pool was removed)."
   }
 }
 

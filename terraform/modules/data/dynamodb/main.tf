@@ -238,45 +238,13 @@ resource "aws_dynamodb_table" "graph" {
   tags = var.tags
 }
 
-resource "aws_dynamodb_table" "agent_pool" {
-  name           = "${var.project_name}-agent-pool-${var.environment}"
-  billing_mode   = local.billing_mode
-  hash_key       = "workerId"
-  read_capacity  = local.read_capacity
-  write_capacity = local.write_capacity
-
-  attribute {
-    name = "workerId"
-    type = "S"
-  }
-
-  attribute {
-    name = "status"
-    type = "S"
-  }
-
-  global_secondary_index {
-    name            = "StatusIndex"
-    projection_type = "ALL"
-    read_capacity   = local.read_capacity
-    write_capacity  = local.write_capacity
-
-    key_schema {
-      attribute_name = "status"
-      key_type       = "HASH"
-    }
-  }
-
-  tags = var.tags
-}
-
-# Per-sprint dispatch lock for the AgentCore path (Phase C of the ECS ->
-# AgentCore migration, see docs/concepts/agent-compute-migration.md). The
-# agent-dispatcher lambda does a conditional write keyed by sprintId before
-# InvokeAgentRuntime, so at most one agent dispatches per sprint at a time. The
-# `ttl` attribute self-heals a missed release: once it expires the lock is
-# treated as stale and can be taken over. Release is the agent's responsibility
-# (clears the item on completion) — a later-phase wiring point.
+# Per-sprint dispatch lock for the AgentCore path (see
+# docs/concepts/agent-compute-migration.md). The agent-dispatcher lambda does a
+# conditional write keyed by sprintId before InvokeAgentRuntime, so at most one
+# agent dispatches per sprint at a time. The `ttl` attribute self-heals a missed
+# release: once it expires the lock is treated as stale and can be taken over.
+# Release is the agent's responsibility — the AgentCore runtime sets the item to
+# status='released' on terminal completion (workspace-runner releaseDispatchLock).
 resource "aws_dynamodb_table" "agent_locks" {
   name           = "${var.project_name}-agent-locks-${var.environment}"
   billing_mode   = local.billing_mode

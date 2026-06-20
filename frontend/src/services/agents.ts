@@ -49,26 +49,6 @@ export interface UserStory {
   updatedAt?: number;
 }
 
-export interface PoolWorker {
-  workerId: string;
-  status: 'idle' | 'assigned' | 'busy' | 'starting' | 'draining';
-  version: string;
-  availableClis: AgentCli[];
-  /** CLIs installed on the worker that failed to authenticate at startup,
-   *  mapped to the human-readable error message. */
-  cliAuthErrors?: Partial<Record<AgentCli, string>>;
-  agentCli?: AgentCli | null; // legacy
-  taskArn?: string;
-  lastHeartbeat?: number;
-  job?: { executionId: string; projectId: string; agentType: string } | null;
-}
-
-export interface PoolStatus {
-  workers: PoolWorker[];
-  currentVersion: string;
-  poolSize: number;
-}
-
 export interface AgentCapabilities {
   available: AgentCli[];
   runtimeModelOverride?: Record<AgentCli, boolean>;
@@ -106,25 +86,6 @@ export interface TaskAgentStatus {
 }
 
 export const agentsService = {
-  // Pool admin
-  async getPool(): Promise<PoolStatus> {
-    return api.get('/agents/pool');
-  },
-
-  async recyclePool(): Promise<{ drained: number; version: string }> {
-    return api.post('/agents/pool/recycle', {});
-  },
-
-  async warmPool(
-    count?: number,
-  ): Promise<{ launched: { workerId: string; taskArn: string }[]; version: string }> {
-    return api.post('/agents/pool/warm', { count });
-  },
-
-  async killWorker(workerId: string): Promise<void> {
-    return api.delete(`/agents/pool/${encodeURIComponent(workerId)}`);
-  },
-
   // Agent CLI capabilities — which CLIs are installed in the current image
   async getCapabilities(): Promise<AgentCapabilities> {
     return api.get('/agents/capabilities');

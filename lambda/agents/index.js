@@ -1,19 +1,14 @@
-// Agents Lambda - handles agent task pool, status, Q&A, and graph queries
-const {
-  ECSClient,
-  RunTaskCommand,
-  DescribeTasksCommand,
-  StopTaskCommand,
-} = require('@aws-sdk/client-ecs');
+// Agents Lambda - handles agent dispatch, status, Q&A, and graph queries.
+// Dispatch is AgentCore-only: new jobs are enqueued onto the FIFO jobs queue and
+// the agent-dispatcher lambda InvokeAgentRuntime. The ECS warm pool has been
+// decommissioned (Phase E of the ECS -> AgentCore migration, see
+// docs/concepts/agent-compute-migration.md).
 const { DynamoDBClient } = require('@aws-sdk/client-dynamodb');
 const {
   DynamoDBDocumentClient,
   QueryCommand,
   GetCommand,
   UpdateCommand,
-  PutCommand,
-  DeleteCommand,
-  ScanCommand,
 } = require('@aws-sdk/lib-dynamodb');
 const { SSMClient, GetParametersCommand, PutParameterCommand } = require('@aws-sdk/client-ssm');
 const { SQSClient, SendMessageCommand } = require('@aws-sdk/client-sqs');
@@ -38,28 +33,21 @@ const { normalizeCliModels, parseCliModels } = require('./shared/cli-models');
 // strategy, so tenancy is simply deferred here. See the graph migration
 // open-decisions doc (D7).
 
-const ecs = new ECSClient({});
 const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({}));
 const ssm = new SSMClient({ region: process.env.AWS_REGION || 'us-east-1' });
 const sqs = new SQSClient({});
 
-// Dispatch mode — gates the ECS warm pool path vs. the AgentCore queue path
-// (Phase C of the ECS -> AgentCore migration, see
-// docs/concepts/agent-compute-migration.md). Default 'ecs' keeps the existing
-// pool path byte-for-byte unchanged until the Phase E cutover. When 'agentcore',
-// new jobs are enqueued onto the FIFO jobs queue and dispatched by the
-// agent-dispatcher lambda instead of RunTask / the warm pool.
-const AGENT_DISPATCH_MODE = process.env.AGENT_DISPATCH_MODE || 'ecs';
+// Dispatch is AgentCore-only since the Phase E cutover: every new job is enqueued
+// onto the FIFO jobs queue (enqueueJob) and dispatched by the agent-dispatcher
+// lambda via InvokeAgentRuntime. The ECS warm pool, its pool table, and the
+// RunTask path are gone.
 const AGENT_JOBS_QUEUE_URL = process.env.AGENT_JOBS_QUEUE_URL || '';
 
-const POOL_TABLE = process.env.POOL_TABLE || '';
-const POOL_SIZE = parseInt(process.env.POOL_SIZE || '5', 10);
-const MAX_POOL_WORKERS = parseInt(process.env.MAX_POOL_WORKERS || String(POOL_SIZE * 2), 10);
-const POOL_TASK_DEFINITION_ARN = process.env.AGENT_TASK_DEFINITION_ARN || '';
-const POOL_VERSION = process.env.POOL_VERSION || 'unknown';
-const STALE_STARTING_MS = 5 * 60 * 1000; // 5 minutes
-const STALE_IDLE_MS = 3 * 60 * 1000; // 3 minutes
-const STALE_BUSY_MS = 30 * 60 * 1000; // 30 minutes — sub-agents should not run this long
+// CLIs baked into the AgentCore image (see lambda/agents-ecs/Dockerfile.agentcore:
+// Kiro CLI, claude-agent-acp, opencode-ai). The serverless runtime has no live
+// pool to scan, so capabilities are this static list.
+const AGENTCORE_CLIS = ['claude', 'opencode', 'kiro'];
+
 const RUNTIME_MODEL_OVERRIDE = {
   kiro: true,
   // Claude honors a runtime model override: the driver injects the resolved
@@ -79,13 +67,13 @@ const RUNTIME_MODEL_OVERRIDE = {
 
 const { isSafeRepo, isSafeRef } = require('./shared/repo-validation');
 
-// --- AgentCore dispatch (Phase C) ---
+// --- AgentCore dispatch ---
 
 // Enqueue a job onto the FIFO jobs queue for the agent-dispatcher lambda.
 // MessageGroupId = sprintId serializes dispatch per sprint; MessageDeduplicationId
 // = executionId makes the send idempotent (executionId is unique per request),
-// so content-based dedup is disabled on the queue. Used only when
-// AGENT_DISPATCH_MODE=agentcore; the ECS pool path never calls this.
+// so content-based dedup is disabled on the queue. This is the only dispatch path
+// (the ECS warm pool was removed in Phase E).
 async function enqueueJob(job) {
   await sqs.send(
     new SendMessageCommand({
@@ -95,24 +83,6 @@ async function enqueueJob(job) {
       MessageDeduplicationId: job.executionId,
     }),
   );
-}
-
-// --- Task Pool Logic ---
-
-async function findIdleWorkers(agentCli) {
-  if (!POOL_TABLE) return [];
-  const result = await ddb.send(
-    new QueryCommand({
-      TableName: POOL_TABLE,
-      IndexName: 'StatusIndex',
-      KeyConditionExpression: '#s = :s',
-      FilterExpression: 'version = :v AND contains(availableClis, :cli)',
-      ExpressionAttributeNames: { '#s': 'status' },
-      ExpressionAttributeValues: { ':s': 'idle', ':v': POOL_VERSION, ':cli': agentCli },
-      Limit: 10,
-    }),
-  );
-  return result.Items || [];
 }
 
 // ---------------------------------------------------------------------------
@@ -207,233 +177,6 @@ async function checkCliConfigured(cliName) {
       reason: `Could not read credential for ${humanCliName(cliName)} from SSM: ${err.message}`,
     };
   }
-}
-
-/**
- * Collect the most recent auth error for a CLI across current-version workers.
- * Returns a string (the first non-empty message) or null if no worker has
- * reported an error yet.
- */
-async function collectWorkerAuthError(cliName) {
-  if (!POOL_TABLE) return null;
-  try {
-    const result = await ddb.send(new ScanCommand({ TableName: POOL_TABLE }));
-    for (const w of result.Items || []) {
-      if (w.version !== POOL_VERSION) continue;
-      const msg = w.cliAuthErrors?.[cliName];
-      if (msg) return msg;
-    }
-  } catch (err) {
-    console.error('[agents] collectWorkerAuthError scan failed:', err.message);
-  }
-  return null;
-}
-
-async function assignJobToWorker(workerId, job) {
-  await ddb.send(
-    new UpdateCommand({
-      TableName: POOL_TABLE,
-      Key: { workerId },
-      UpdateExpression: 'SET #s = :assigned, job = :job, lastHeartbeat = :t',
-      ConditionExpression: '#s = :idle',
-      ExpressionAttributeNames: { '#s': 'status' },
-      ExpressionAttributeValues: {
-        ':assigned': 'assigned',
-        ':idle': 'idle',
-        ':job': job,
-        ':t': Date.now(),
-      },
-    }),
-  );
-}
-
-async function launchPoolWorker(workerId) {
-  const result = await ecs.send(
-    new RunTaskCommand({
-      cluster: process.env.ECS_CLUSTER_ARN,
-      taskDefinition: POOL_TASK_DEFINITION_ARN,
-      launchType: 'FARGATE',
-      enableExecuteCommand: true,
-      networkConfiguration: {
-        awsvpcConfiguration: {
-          subnets: JSON.parse(process.env.PRIVATE_SUBNET_IDS || '[]'),
-          securityGroups: [process.env.AGENT_SECURITY_GROUP_ID],
-          assignPublicIp: 'DISABLED',
-        },
-      },
-      overrides: {
-        containerOverrides: [
-          {
-            name: 'agent',
-            environment: [
-              { name: 'WORKER_ID', value: workerId },
-              // CLIs are discovered at runtime by probing installed binaries —
-              // no AGENT_CAPABILITIES override needed.
-            ],
-          },
-        ],
-      },
-    }),
-  );
-  const task = result.tasks?.[0];
-  if (!task) throw new Error('Failed to launch pool worker');
-
-  await ddb.send(
-    new PutCommand({
-      TableName: POOL_TABLE,
-      Item: {
-        workerId,
-        status: 'starting',
-        taskArn: task.taskArn,
-        version: 'starting',
-        lastHeartbeat: Date.now(),
-      },
-    }),
-  );
-
-  return task.taskArn;
-}
-
-async function cleanupStaleWorkers() {
-  if (!POOL_TABLE) return;
-  const now = Date.now();
-  for (const status of ['starting', 'idle', 'busy']) {
-    const threshold =
-      status === 'starting' ? STALE_STARTING_MS : status === 'idle' ? STALE_IDLE_MS : STALE_BUSY_MS;
-    const result = await ddb.send(
-      new QueryCommand({
-        TableName: POOL_TABLE,
-        IndexName: 'StatusIndex',
-        KeyConditionExpression: '#s = :s',
-        ExpressionAttributeNames: { '#s': 'status' },
-        ExpressionAttributeValues: { ':s': status },
-      }),
-    );
-    for (const w of result.Items || []) {
-      if (w.lastHeartbeat && now - w.lastHeartbeat > threshold) {
-        console.log(
-          `Cleaning up stale ${status} worker ${w.workerId} (last heartbeat ${now - w.lastHeartbeat}ms ago)`,
-        );
-        // When cleaning up a stale busy worker with a sprint job, mark Sprint and AgentRun as failed.
-        // Discussion assists never own the Sprint status — only their AgentRun is failed.
-        if (status === 'busy' && w.job?.sprintId) {
-          const isDiscussionJob = (w.job.agentType || '').toLowerCase() === 'discussion';
-          try {
-            const completedAt = new Date().toISOString();
-            // Discussion assists never own the Sprint status — skip the Sprint
-            // update for them, but still fail their AgentRun below.
-            if (!isDiscussionJob) {
-              await updateNode({
-                label: 'Sprint',
-                id: w.job.sprintId,
-                properties: { current_agent_status: 'failed', agent_completed_at: completedAt },
-              });
-            }
-            if (w.job.executionId) {
-              // AgentRun is keyed by execution_id (a property, not the node id),
-              // so look it up via findNodes before updating.
-              const runs = await findNodes({
-                label: 'AgentRun',
-                property: 'execution_id',
-                value: w.job.executionId,
-              });
-              for (const r of runs) {
-                await updateNode({
-                  label: 'AgentRun',
-                  id: r.id,
-                  properties: { status: 'failed', completed_at: completedAt },
-                });
-              }
-            }
-          } catch (e) {
-            console.error('Failed to update the graph for stale worker:', e.message);
-          }
-        }
-        if (w.taskArn)
-          await ecs
-            .send(
-              new StopTaskCommand({
-                cluster: process.env.ECS_CLUSTER_ARN,
-                task: w.taskArn,
-                reason: `Stale ${status} worker cleanup`,
-              }),
-            )
-            .catch(() => {});
-        await ddb
-          .send(new DeleteCommand({ TableName: POOL_TABLE, Key: { workerId: w.workerId } }))
-          .catch(() => {});
-      }
-    }
-  }
-}
-
-async function ensurePoolSize() {
-  if (!POOL_TABLE || !POOL_TASK_DEFINITION_ARN) return;
-  try {
-    const poolVersion = POOL_VERSION;
-    const queryByStatus = async (status) => {
-      const r = await ddb.send(
-        new QueryCommand({
-          TableName: POOL_TABLE,
-          IndexName: 'StatusIndex',
-          KeyConditionExpression: '#s = :s',
-          FilterExpression: 'version = :v',
-          ExpressionAttributeNames: { '#s': 'status' },
-          ExpressionAttributeValues: { ':s': status, ':v': poolVersion },
-        }),
-      );
-      return r.Items || [];
-    };
-    const idle = await queryByStatus('idle');
-    const busy = await queryByStatus('busy');
-    const starting = await queryByStatus('starting');
-    const assigned = await queryByStatus('assigned');
-    const total = idle.length + busy.length + starting.length + assigned.length;
-
-    // Cull excess idle workers beyond POOL_SIZE
-    if (idle.length > POOL_SIZE) {
-      const excess = idle.slice(POOL_SIZE);
-      for (const w of excess) {
-        console.log(`Draining excess idle worker ${w.workerId}`);
-        await ddb
-          .send(
-            new UpdateCommand({
-              TableName: POOL_TABLE,
-              Key: { workerId: w.workerId },
-              UpdateExpression: 'SET #s = :s',
-              ExpressionAttributeNames: { '#s': 'status' },
-              ExpressionAttributeValues: { ':s': 'draining' },
-            }),
-          )
-          .catch(() => {});
-      }
-    }
-
-    // Launch new workers to fill up to POOL_SIZE
-    for (let i = 0; i < Math.max(0, POOL_SIZE - total); i++) {
-      await launchPoolWorker(`worker-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
-    }
-  } catch (err) {
-    console.error('ensurePoolSize error:', err.message);
-  }
-}
-
-async function getTaskStatus(taskArn) {
-  const result = await ecs.send(
-    new DescribeTasksCommand({ cluster: process.env.ECS_CLUSTER_ARN, tasks: [taskArn] }),
-  );
-  const task = result.tasks?.[0];
-  if (!task) return { status: 'STOPPED', lastStatus: 'UNKNOWN' };
-  const lastStatus = task.lastStatus;
-  const stoppedReason = task.stoppedReason || '';
-  let status;
-  if (['RUNNING', 'PENDING', 'PROVISIONING'].includes(lastStatus)) status = 'RUNNING';
-  else if (lastStatus === 'STOPPED') {
-    const exitCode = task.containers?.[0]?.exitCode;
-    status =
-      exitCode === 0 ? 'SUCCEEDED' : stoppedReason.includes('imeout') ? 'TIMED_OUT' : 'FAILED';
-  } else status = 'RUNNING';
-  return { status, lastStatus, stoppedReason };
 }
 
 // --- Handler ---
@@ -575,139 +318,34 @@ exports.handler = async (event) => {
       return response(200, { saved: true });
     }
 
-    // ===== POOL ADMIN ENDPOINTS =====
+    // ===== POOL ADMIN ENDPOINTS (AgentCore serverless — no live pool) =====
+    // The frontend Admin page still calls these; under AgentCore there is no
+    // warm pool to manage, so capabilities are static and the pool ops are no-ops
+    // (they MUST return 200 so the Admin page does not surface an error).
 
-    // GET /agents/capabilities — CLIs available across live pool workers.
-    // Always derived from the live pool — no static fallback.
-    // Returns an empty list when no workers are running; warm the pool first.
+    // GET /agents/capabilities — CLIs baked into the AgentCore image.
     if (httpMethod === 'GET' && path.endsWith('/capabilities')) {
-      const cliSet = new Set();
-      if (POOL_TABLE) {
-        try {
-          const result = await ddb.send(new ScanCommand({ TableName: POOL_TABLE }));
-          for (const w of result.Items || []) {
-            for (const cli of w.availableClis || []) {
-              cliSet.add(cli);
-            }
-          }
-        } catch (e) {
-          console.error('[capabilities] pool scan failed:', e.message);
-        }
-      }
       return response(200, {
-        available: [...cliSet],
+        available: [...AGENTCORE_CLIS],
         runtimeModelOverride: RUNTIME_MODEL_OVERRIDE,
       });
     }
 
-    // GET /agents/pool - List all pool workers
+    // GET /agents/pool — serverless: no workers to list, scale-to-zero.
     if (httpMethod === 'GET' && path.endsWith('/pool') && !workerId) {
-      if (!POOL_TABLE)
-        return response(200, { workers: [], currentVersion: POOL_VERSION, poolSize: POOL_SIZE });
-      const result = await ddb.send(new ScanCommand({ TableName: POOL_TABLE }));
-      const workers = (result.Items || []).map((w) => ({
-        workerId: w.workerId,
-        status: w.status,
-        version: w.version || 'unknown',
-        availableClis: w.availableClis || [],
-        cliAuthErrors: w.cliAuthErrors || {},
-        agentCli: w.agentCli || null, // legacy field, kept for compatibility
-        taskArn: w.taskArn,
-        lastHeartbeat: w.lastHeartbeat,
-        job: w.job
-          ? {
-              executionId: w.job.executionId,
-              projectId: w.job.projectId,
-              agentType: w.job.agentType,
-            }
-          : null,
-      }));
-      return response(200, { workers, currentVersion: POOL_VERSION, poolSize: POOL_SIZE });
+      return response(200, { workers: [], currentVersion: 'agentcore', poolSize: 0 });
     }
 
-    // POST /agents/pool/warm - Launch workers to fill pool
-    if (httpMethod === 'POST' && path.endsWith('/pool/warm')) {
-      if (!POOL_TABLE) return response(400, { error: 'Pool not configured' });
-      const input = JSON.parse(body || '{}');
-      const count = Math.min(input.count || POOL_SIZE, 10);
-      const launched = [];
-      for (let i = 0; i < count; i++) {
-        const wid = `worker-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-        const arn = await launchPoolWorker(wid);
-        launched.push({ workerId: wid, taskArn: arn });
-      }
-      return response(200, { launched, version: POOL_VERSION });
-    }
-
-    // POST /agents/pool/recycle - Drain old-version workers and warm new ones
-    if (httpMethod === 'POST' && path.endsWith('/pool/recycle')) {
-      if (!POOL_TABLE) return response(400, { error: 'Pool not configured' });
-      const poolVersion = POOL_VERSION;
-      let drained = 0;
-      for (const status of ['idle', 'busy', 'assigned', 'starting']) {
-        const result = await ddb.send(
-          new QueryCommand({
-            TableName: POOL_TABLE,
-            IndexName: 'StatusIndex',
-            KeyConditionExpression: '#s = :s',
-            FilterExpression: 'version <> :v',
-            ExpressionAttributeNames: { '#s': 'status' },
-            ExpressionAttributeValues: { ':s': status, ':v': poolVersion },
-          }),
-        );
-        for (const item of result.Items || []) {
-          if (status === 'idle' || status === 'starting') {
-            if (item.taskArn)
-              await ecs
-                .send(
-                  new StopTaskCommand({
-                    cluster: process.env.ECS_CLUSTER_ARN,
-                    task: item.taskArn,
-                    reason: 'Pool recycle',
-                  }),
-                )
-                .catch(() => {});
-            await ddb
-              .send(new DeleteCommand({ TableName: POOL_TABLE, Key: { workerId: item.workerId } }))
-              .catch(() => {});
-          } else {
-            await ddb
-              .send(
-                new UpdateCommand({
-                  TableName: POOL_TABLE,
-                  Key: { workerId: item.workerId },
-                  UpdateExpression: 'SET #s = :s',
-                  ExpressionAttributeNames: { '#s': 'status' },
-                  ExpressionAttributeValues: { ':s': 'draining' },
-                }),
-              )
-              .catch(() => {});
-          }
-          drained++;
-        }
-      }
-      await ensurePoolSize();
-      return response(200, { drained, version: poolVersion });
-    }
-
-    // DELETE /agents/pool/{workerId} - Kill a specific worker
-    if (httpMethod === 'DELETE' && workerId) {
-      if (!POOL_TABLE) return response(400, { error: 'Pool not configured' });
-      const worker = await ddb.send(new GetCommand({ TableName: POOL_TABLE, Key: { workerId } }));
-      if (!worker.Item) return response(404, { error: 'Worker not found' });
-      if (worker.Item.taskArn) {
-        await ecs
-          .send(
-            new StopTaskCommand({
-              cluster: process.env.ECS_CLUSTER_ARN,
-              task: worker.Item.taskArn,
-              reason: 'Killed by admin',
-            }),
-          )
-          .catch(() => {});
-      }
-      await ddb.send(new DeleteCommand({ TableName: POOL_TABLE, Key: { workerId } }));
-      return response(200, { killed: true });
+    // POST /agents/pool/warm, POST /agents/pool/recycle, DELETE /agents/pool/{workerId}
+    // — warm-pool operations with no meaning under AgentCore. No-op (200).
+    if (
+      (httpMethod === 'POST' && (path.endsWith('/pool/warm') || path.endsWith('/pool/recycle'))) ||
+      (httpMethod === 'DELETE' && workerId)
+    ) {
+      return response(200, {
+        ok: true,
+        message: 'AgentCore is serverless (scale-to-zero); no pool to manage.',
+      });
     }
 
     // ===== PROJECT AGENT ENDPOINTS =====
@@ -791,21 +429,17 @@ exports.handler = async (event) => {
 
       // Pre-flight: verify the project's selected CLI has credentials configured.
       // Without this check, a misconfigured CLI (missing/invalid SSM key) would
-      // cause the pool worker's authenticate() to silently fail, the CLI would
-      // never be advertised, and the job would hang until the 45-minute stale
-      // timeout. System/orchestrator re-triggers skip this check because they
-      // represent internal re-entries for jobs already past the user-facing gate.
+      // cause the agent's authenticate() to silently fail and the job would hang
+      // until the stale timeout. System/orchestrator re-triggers skip this check
+      // because they represent internal re-entries for jobs already past the
+      // user-facing gate.
       if (userId !== 'system' && userId !== 'orchestrator') {
         const preflight = await checkCliConfigured(projectAgentCli);
         if (!preflight.configured) {
-          // If any worker already tried and failed to authenticate, surface the
-          // real reason (e.g. "kiro-cli whoami failed — invalid key") instead
-          // of the generic "not configured" message.
-          const workerErr = await collectWorkerAuthError(projectAgentCli);
           return response(400, {
             error: 'cli_unavailable',
             cli: projectAgentCli,
-            message: workerErr || preflight.reason,
+            message: preflight.reason,
             actionHref: '/admin#agent-settings',
             actionLabel: 'Open Agent Settings',
           });
@@ -904,102 +538,13 @@ exports.handler = async (event) => {
         requestedByName: input.requestedByName || '',
       };
 
-      // Dispatch the job. Two paths gated by AGENT_DISPATCH_MODE:
-      //   - 'agentcore': enqueue onto the FIFO jobs queue; the agent-dispatcher
-      //     lambda acquires the per-sprint lock and InvokeAgentRuntime. No pool.
-      //   - 'ecs' (default): the existing warm-pool path below, byte-for-byte
-      //     unchanged. Kept intact until the Phase E cutover.
-      // The status/graph writes after this block are identical for both paths;
-      // for the agentcore path taskArn is the executionId (there is no ECS task
-      // ARN), which the status reads handle (executionId is the source of truth).
-      let taskArn;
-      if (AGENT_DISPATCH_MODE === 'agentcore') {
-        // AgentCore path: enqueue the (identical) job blob onto the FIFO jobs
-        // queue and skip the pool machinery entirely. There is no ECS task ARN,
-        // so the executionId stands in as the execution pointer for the status
-        // writes below (the status reads already treat executionId as the source
-        // of truth via AGENT_OUTPUTS_TABLE).
-        await enqueueJob(job);
-        taskArn = executionId;
-      } else {
-        // ---- ECS warm-pool path (default; unchanged until Phase E cutover) ----
-        // Cleanup stale workers before looking for idle ones
-        await cleanupStaleWorkers().catch((e) =>
-          console.error('cleanupStaleWorkers error:', e.message),
-        );
-
-        // Try to assign to an idle worker — retry multiple candidates to handle
-        // race conditions where another job grabs the same worker concurrently.
-        const idleWorkers = await findIdleWorkers(job.agentCli);
-        for (const idle of idleWorkers) {
-          try {
-            await assignJobToWorker(idle.workerId, job);
-            taskArn = idle.taskArn || idle.workerId;
-            break;
-          } catch {
-            // ConditionalCheckFailed — another request grabbed this worker, try next
-            console.log(
-              `[agents] Worker ${idle.workerId} assignment failed (likely race), trying next`,
-            );
-          }
-        }
-        if (!taskArn) {
-          if (POOL_TABLE) {
-            const allWorkers = await ddb.send(new ScanCommand({ TableName: POOL_TABLE }));
-            const items = allWorkers.Items || [];
-
-            // Before launching a fresh worker, check whether any *existing* worker
-            // has already tried and failed to authenticate this CLI. If so, a new
-            // worker running the same image will fail the same way — fail fast and
-            // surface the real reason instead of making the user wait 45 minutes
-            // for the stale timeout.
-            if (userId !== 'system' && userId !== 'orchestrator') {
-              // Only look at workers on the current pool version; older versions
-              // may have had different CLIs installed or different credentials.
-              const currentVersion = items.filter((w) => w.version === POOL_VERSION);
-              const anyAdvertising = currentVersion.some((w) =>
-                (w.availableClis || []).includes(job.agentCli),
-              );
-              if (currentVersion.length > 0 && !anyAdvertising) {
-                // Pick the first reported auth error for this CLI.
-                const reported = currentVersion
-                  .map((w) => w.cliAuthErrors?.[job.agentCli])
-                  .find(Boolean);
-                if (reported) {
-                  return response(400, {
-                    error: 'cli_unavailable',
-                    cli: job.agentCli,
-                    message: `${humanCliName(job.agentCli)} failed to authenticate on every worker: ${reported}`,
-                    actionHref: '/admin#agent-settings',
-                    actionLabel: 'Open Agent Settings',
-                  });
-                }
-              }
-            }
-
-            // Check pool cap before launching a new worker (reuse the scan above)
-            if (items.length >= MAX_POOL_WORKERS) {
-              return response(503, {
-                error: 'Agent pool at capacity',
-                message: `Maximum ${MAX_POOL_WORKERS} workers reached. Please try again shortly.`,
-              });
-            }
-          }
-          const wid = `worker-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-          const arn = await launchPoolWorker(wid);
-          await ddb.send(
-            new UpdateCommand({
-              TableName: POOL_TABLE,
-              Key: { workerId: wid },
-              UpdateExpression: 'SET #s = :s, job = :j',
-              ExpressionAttributeNames: { '#s': 'status' },
-              ExpressionAttributeValues: { ':s': 'assigned', ':j': job },
-            }),
-          );
-          taskArn = arn;
-        }
-        ensurePoolSize().catch(() => {});
-      }
+      // Enqueue the job onto the FIFO jobs queue; the agent-dispatcher lambda
+      // acquires the per-sprint lock and InvokeAgentRuntime. There is no ECS task
+      // ARN, so the executionId stands in as the execution pointer for the status
+      // writes below (the status reads already treat executionId as the source of
+      // truth via AGENT_OUTPUTS_TABLE).
+      await enqueueJob(job);
+      const taskArn = executionId;
 
       try {
         // Store execution info on Task node for sub-agents
@@ -1173,9 +718,6 @@ exports.handler = async (event) => {
       const sprintId = event.queryStringParameters?.sprintId;
       console.log('[GET /agents] projectId:', projectId, 'sprintId:', sprintId);
 
-      // Proactively prune stale workers on every status poll (fire-and-forget)
-      cleanupStaleWorkers().catch((e) => console.error('cleanupStaleWorkers error:', e.message));
-
       // Use Sprint node if sprintId provided, otherwise fallback to Project
       const vertexLabel = sprintId ? 'Sprint' : 'Project';
       const vertexId = sprintId || projectId;
@@ -1214,48 +756,13 @@ exports.handler = async (event) => {
         }
       };
 
-      // Check pool first - it's the source of truth for running agents
-      // Use GSI queries instead of full table scan
-      if (POOL_TABLE) {
-        const poolWorkers = [];
-        for (const poolStatus of ['busy', 'assigned']) {
-          const qr = await ddb.send(
-            new QueryCommand({
-              TableName: POOL_TABLE,
-              IndexName: 'StatusIndex',
-              KeyConditionExpression: '#s = :s',
-              ExpressionAttributeNames: { '#s': 'status' },
-              ExpressionAttributeValues: { ':s': poolStatus },
-            }),
-          );
-          poolWorkers.push(...(qr.Items || []));
-        }
-        for (const w of poolWorkers) {
-          const matchesProject = w.job?.projectId === projectId;
-          const matchesSprint = sprintId ? w.job?.sprintId === sprintId : true;
-          if (matchesProject && matchesSprint) {
-            // Found running agent - sync graph store
-            await updateNode({
-              label: vertexLabel,
-              id: vertexId,
-              properties: {
-                current_execution_arn: w.taskArn,
-                current_execution_id: w.job.executionId,
-                current_agent_status: 'running',
-              },
-            });
-            return response(200, {
-              executionArn: w.taskArn,
-              executionId: w.job.executionId,
-              status: 'RUNNING',
-            });
-          }
-        }
-      }
-
-      // No running agent in pool - check historical status
+      // Under AgentCore there is no pool table to consult — AGENT_OUTPUTS_TABLE
+      // (written by the agent's saveStatus) is the source of truth for terminal
+      // status, and the Sprint/Project node's current_agent_status reflects the
+      // in-flight run.
       if (arn) {
-        // Stale timeout: if agent_started_at > 45 min ago and no worker found, mark as failed
+        // Stale timeout: if agent_started_at > 45 min ago and no terminal output
+        // has landed, mark as failed (the AgentCore session has long since gone).
         const STALE_AGENT_MS = 45 * 60 * 1000;
         if (agentStartedAt) {
           const elapsed = Date.now() - new Date(agentStartedAt).getTime();
@@ -1295,27 +802,19 @@ exports.handler = async (event) => {
             return response(200, { executionArn: arn, executionId: execId, status: mapped });
           }
         }
-        try {
-          const taskStatus = await getTaskStatus(arn);
-          const statusStr = taskStatus.status.toLowerCase();
-          if (taskStatus.status === 'SUCCEEDED' || taskStatus.status === 'FAILED') {
-            await writeTerminalStatus(statusStr, execId);
-          } else {
-            await updateNode({
-              label: vertexLabel,
-              id: vertexId,
-              properties: { current_agent_status: statusStr },
-            });
-          }
-          return response(200, {
-            executionArn: arn,
-            executionId: execId,
-            status: taskStatus.status,
-          });
-        } catch {
-          await writeTerminalStatus('failed', execId);
-          return response(200, { executionArn: arn, executionId: execId, status: 'FAILED' });
-        }
+
+        // No terminal output yet and not stale — the run is still in flight. Map
+        // the node's current_agent_status to the API status the frontend expects.
+        const nodeStatus = (node.current_agent_status || 'running').toLowerCase();
+        const mapped =
+          nodeStatus === 'completed'
+            ? 'SUCCEEDED'
+            : nodeStatus === 'failed'
+              ? 'FAILED'
+              : nodeStatus === 'cancelled'
+                ? 'STOPPED'
+                : 'RUNNING';
+        return response(200, { executionArn: arn, executionId: execId, status: mapped });
       }
 
       return response(200, { executionArn: null, executionId: null, status: null });
@@ -1421,8 +920,8 @@ exports.handler = async (event) => {
 
     // GET /agents/{taskId}
     if (httpMethod === 'GET' && taskId && !questionId) {
-      // Check agent-outputs table first (pool workers keep ECS task running across jobs)
-      // taskId may be an executionId (exec-...) or an ECS task ARN
+      // AGENT_OUTPUTS_TABLE is the source of truth for terminal status.
+      // taskId is the executionId (exec-...) under AgentCore.
       if (process.env.AGENT_OUTPUTS_TABLE) {
         // Try taskId directly as executionId
         let outputQuery = await ddb.send(
@@ -1456,32 +955,13 @@ exports.handler = async (event) => {
           });
         }
       }
-      const taskStatus = await getTaskStatus(taskId);
-      return response(200, { status: taskStatus.status, executionArn: taskId });
+      // No terminal output recorded yet — the run is still in flight (or never
+      // produced output). There is no ECS task to describe under AgentCore.
+      return response(200, { status: 'RUNNING', executionArn: taskId });
     }
 
     // DELETE /agents/{taskId}
     if (httpMethod === 'DELETE' && taskId) {
-      // Find the worker with this taskArn and clear its job
-      if (POOL_TABLE) {
-        const scan = await ddb.send(new ScanCommand({ TableName: POOL_TABLE }));
-        for (const w of scan.Items || []) {
-          if (w.taskArn === taskId && w.job) {
-            await ddb
-              .send(
-                new UpdateCommand({
-                  TableName: POOL_TABLE,
-                  Key: { workerId: w.workerId },
-                  UpdateExpression: 'SET #s = :s, job = :j',
-                  ExpressionAttributeNames: { '#s': 'status' },
-                  ExpressionAttributeValues: { ':s': 'idle', ':j': null },
-                }),
-              )
-              .catch(() => {});
-            break;
-          }
-        }
-      }
       // Clear execution state from the graph store (both Project and Sprint nodes)
       try {
         // Clear Project node (backward compatibility). Clearing a property =

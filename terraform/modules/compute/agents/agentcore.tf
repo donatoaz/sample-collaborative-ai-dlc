@@ -1,13 +1,12 @@
 # =============================================================================
-# AgentCore Runtime (Phase D of the ECS warm pool -> Bedrock AgentCore
-# migration). See docs/concepts/agent-compute-migration.md.
+# AgentCore Runtime (Bedrock AgentCore — the only agent compute since Phase E of
+# the ECS warm pool -> AgentCore migration). See
+# docs/concepts/agent-compute-migration.md.
 #
-# ADDITIVE: this provisions the aws_bedrockagentcore_agent_runtime resource and
-# its execution IAM role alongside the still-running ECS task def / warm pool.
-# Nothing in main.tf (the amd64 pool image, the ECS task def, the agent_task /
-# agent_execution roles) is touched. The container image is the Phase B ARM64
-# image (module.agentcore_docker_build.image_uri). Cutover to AgentCore happens
-# in Phase E (flip agent_dispatch_mode), not here.
+# This provisions the aws_bedrockagentcore_agent_runtime resource and its
+# execution IAM role. The ECS warm pool (task def, agent_task / agent_execution
+# roles, SG, log group, amd64 pool image) was removed in Phase E; the container
+# image is the ARM64 AgentCore image (module.agentcore_docker_build.image_uri).
 #
 # The runtime runs off-VPC (network_mode = PUBLIC) and bills per active session,
 # so there is no security group / subnet wiring here (network_mode_config is only
@@ -15,11 +14,9 @@
 # =============================================================================
 
 # Execution IAM role assumed by the AgentCore runtime while a session is active.
-# Mirrors the ECS task role's grants (aws_iam_role_policy.agent_task in main.tf)
-# MINUS the ECS-Exec ssmmessages:* statement (ECS Exec is not applicable to
-# AgentCore). The agent CLIs still authenticate to Bedrock via
-# AWS_BEARER_TOKEN_BEDROCK, so — like the task role — this role grants no
-# bedrock:InvokeModel (see the SSM statement comment in main.tf).
+# Grants S3 / DynamoDB (graph + locks + questions/outputs) / SSM / WebSocket /
+# lambda-invoke — the agent CLIs authenticate to Bedrock via
+# AWS_BEARER_TOKEN_BEDROCK, so this role grants no bedrock:InvokeModel.
 #
 # Trust principal: the Bedrock AgentCore service principal. AgentCore is in
 # Preview; "bedrock-agentcore.amazonaws.com" is the documented principal but
@@ -76,11 +73,10 @@ resource "aws_iam_role_policy" "agentcore_ecr" {
   })
 }
 
-# The agent task grants, mirrored from aws_iam_role_policy.agent_task in main.tf.
-# Kept as a separate inline policy so the diff against the task role is obvious
-# and the ECS path stays untouched. The only intentional differences vs the
-# task role are: (1) no ssmmessages:* (ECS Exec, dropped), and (2) logs target a
-# dedicated AgentCore log group instead of the ECS one.
+# The agent task grants for the AgentCore runtime: S3, DynamoDB (graph + the
+# agent-locks dispatch lock + questions/outputs/git-connections), discussion
+# assist-lock, SSM settings, lambda-invoke, WebSocket, and AgentCore-managed
+# CloudWatch Logs. No ssmmessages:* (ECS Exec is not applicable to AgentCore).
 resource "aws_iam_role_policy" "agentcore_task" {
   name = "agentcore-task-policy"
   role = aws_iam_role.agentcore_execution.id
@@ -96,12 +92,7 @@ resource "aws_iam_role_policy" "agentcore_task" {
       {
         Effect   = "Allow"
         Action   = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:Query"]
-        Resource = compact([var.agent_questions_table_arn, var.agent_outputs_table_arn, var.git_connections_table_arn, var.connections_table_arn, var.agent_pool_table_arn])
-      },
-      {
-        Effect   = "Allow"
-        Action   = ["dynamodb:Scan", "dynamodb:DeleteItem"]
-        Resource = compact([var.agent_pool_table_arn])
+        Resource = compact([var.agent_questions_table_arn, var.agent_outputs_table_arn, var.git_connections_table_arn, var.connections_table_arn])
       },
       {
         # Assist-lock heartbeat + release for discussion sessions.
@@ -110,11 +101,20 @@ resource "aws_iam_role_policy" "agentcore_task" {
         Resource = compact([var.discussion_locks_table_arn])
       },
       {
+        # Per-sprint dispatch-lock release (Phase E): the agent's terminal
+        # completion path (workspace-runner releaseDispatchLock) UpdateItems the
+        # agent-locks table to status='released' so the next queued job for the
+        # sprint can dispatch. This is the agent-locks table (the dispatcher's
+        # lock), distinct from the discussion assist-lock above.
+        Effect   = "Allow"
+        Action   = ["dynamodb:UpdateItem"]
+        Resource = compact([var.agent_locks_table_arn])
+      },
+      {
         Effect = "Allow"
         Action = ["dynamodb:Query"]
         Resource = compact([
-          var.connections_table_arn != "" ? "${var.connections_table_arn}/index/*" : "",
-          var.agent_pool_table_arn != "" ? "${var.agent_pool_table_arn}/index/*" : ""
+          var.connections_table_arn != "" ? "${var.connections_table_arn}/index/*" : ""
         ])
       },
       # Graph store (Neptune -> DynamoDB migration): full adjacency-list CRUD on
@@ -162,7 +162,7 @@ resource "aws_iam_role_policy" "agentcore_task" {
       },
       # SSM: read agent settings (bearer token + MCP servers + models) at startup.
       # NOTE: No Bedrock IAM permissions — Claude and OpenCode authenticate
-      # exclusively via AWS_BEARER_TOKEN_BEDROCK (mirrors the ECS task role).
+      # exclusively via AWS_BEARER_TOKEN_BEDROCK.
       {
         Effect = "Allow"
         Action = ["ssm:GetParameter", "ssm:GetParameters"]
@@ -173,8 +173,6 @@ resource "aws_iam_role_policy" "agentcore_task" {
           aws_ssm_parameter.kiro_api_key.arn,
         ]
       },
-      # DROPPED vs the ECS task role: the ssmmessages:* statement (ECS Exec /
-      # SSM Session Manager) — not applicable to AgentCore.
     ]
   })
 }
@@ -241,16 +239,20 @@ resource "aws_bedrockagentcore_agent_runtime" "agent" {
   # the managed session storage mount. Sourced from the SAME vars/SSM params the
   # task def uses, so the two stay in lockstep.
   environment_variables = {
-    GRAPH_TABLE                   = var.graph_table_name
-    ARTIFACTS_BUCKET              = var.artifacts_bucket_name
-    CODE_SNAPSHOTS_BUCKET         = var.code_snapshots_bucket_name
-    SUBMIT_QUESTION_LAMBDA        = var.submit_question_lambda_name
-    AGENT_OUTPUTS_TABLE           = var.agent_outputs_table_name
-    GIT_CONNECTIONS_TABLE         = var.git_connections_table_name
-    QUESTIONS_TABLE               = var.agent_questions_table_name
-    CONNECTIONS_TABLE             = var.connections_table_name
-    WEBSOCKET_ENDPOINT            = var.websocket_endpoint
-    LOCKS_TABLE                   = var.discussion_locks_table_name
+    GRAPH_TABLE            = var.graph_table_name
+    ARTIFACTS_BUCKET       = var.artifacts_bucket_name
+    CODE_SNAPSHOTS_BUCKET  = var.code_snapshots_bucket_name
+    SUBMIT_QUESTION_LAMBDA = var.submit_question_lambda_name
+    AGENT_OUTPUTS_TABLE    = var.agent_outputs_table_name
+    GIT_CONNECTIONS_TABLE  = var.git_connections_table_name
+    QUESTIONS_TABLE        = var.agent_questions_table_name
+    CONNECTIONS_TABLE      = var.connections_table_name
+    WEBSOCKET_ENDPOINT     = var.websocket_endpoint
+    LOCKS_TABLE            = var.discussion_locks_table_name
+    # Per-sprint dispatch lock (agent-locks table) — the agent releases it on
+    # terminal completion (workspace-runner releaseDispatchLock). This is NOT the
+    # discussion assist-lock (LOCKS_TABLE above); it is the dispatcher's lock.
+    AGENT_LOCK_TABLE              = var.agent_locks_table_name
     AGENTS_LAMBDA_NAME            = var.agents_lambda_name
     CREATE_PR_LAMBDA_NAME         = var.create_pr_lambda_name
     AWS_REGION                    = var.aws_region

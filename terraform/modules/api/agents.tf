@@ -28,13 +28,6 @@ module "agents_lambda" {
   vpc_security_group_ids = var.lambda_security_group_ids
 
   environment_variables = {
-    ECS_CLUSTER_ARN           = var.ecs_cluster_arn
-    AGENT_TASK_DEFINITION_ARN = var.agent_task_definition_arn
-    POOL_TABLE                = var.agent_pool_table_name
-    POOL_SIZE                 = tostring(var.pool_size)
-    POOL_VERSION              = var.agent_image_tag
-    PRIVATE_SUBNET_IDS        = jsonencode(var.private_subnet_ids)
-    AGENT_SECURITY_GROUP_ID   = var.agent_security_group_id
     QUESTIONS_TABLE           = var.agent_questions_table_name
     AGENT_OUTPUTS_TABLE       = var.agent_outputs_table_name
     GIT_CONNECTIONS_TABLE     = var.git_connections_table_name
@@ -44,9 +37,8 @@ module "agents_lambda" {
     # event to sprint-channel WS connections.
     CONNECTIONS_TABLE  = var.connections_table_name
     WEBSOCKET_ENDPOINT = var.websocket_api_endpoint_https
-    # AgentCore dispatch (Phase C). Default 'ecs' keeps the warm-pool path; when
-    # 'agentcore' the producer enqueues jobs onto the FIFO queue instead.
-    AGENT_DISPATCH_MODE  = var.agent_dispatch_mode
+    # AgentCore dispatch: every new job is enqueued onto the FIFO jobs queue and
+    # dispatched by the agent-dispatcher lambda. The ECS warm pool is gone.
     AGENT_JOBS_QUEUE_URL = var.agent_jobs_queue_url
   }
 }

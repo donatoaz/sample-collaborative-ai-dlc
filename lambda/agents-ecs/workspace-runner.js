@@ -110,6 +110,52 @@ async function saveStatus(executionId, agentType, projectId, status) {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Per-sprint dispatch-lock release (Phase E of the ECS -> AgentCore migration).
+//
+// The agent-dispatcher acquires a per-sprint lock (DDB conditional write,
+// status='running', PK=sprintId) on the AGENT_LOCK_TABLE before InvokeAgentRuntime,
+// and ONLY self-heals via an 8h TTL. The agent must release it on TERMINAL
+// completion so the next queued job for the sprint can dispatch immediately.
+//
+// WHY THIS IS SAFE TO RELEASE UNCONDITIONALLY HERE
+// -----------------------------------------------------------------------------
+// A run can end two ways — (a) the whole job FINISHED, or (b) the agent PAUSED to
+// ask a human a question. Under the current AgentCore image these are NOT two
+// different process exits: the `ask_question` MCP tool BLOCKS in-process
+// (busy-polls QUESTIONS_TABLE until answered — see mcp-server-graph/index.js),
+// so acp-client.js only exits after `session/prompt` resolves (job done → exit 0)
+// or rejects (job failed → exit 1). There is no "paused for question" exit path.
+// Therefore reaching the end of runJob() is ALWAYS terminal — both 'completed'
+// and 'failed' free the sprint — and releasing the lock here cannot strand a
+// live conversation. (If the answer-question resume path ever re-invokes a still-
+// busy session, agentcore-server's state.busy 409 guard rejects it harmlessly.)
+//
+// We key the release on job.sprintId (the dispatcher's lock PK) and set
+// status='released'. Discussion assists also take the dispatch lock on their
+// sprintId, so this releases their lock too. If the process is killed before
+// reaching here, the lock self-heals via TTL — an early release would be the
+// dangerous failure, so we only ever release at this proven-terminal point.
+async function releaseDispatchLock(job) {
+  const lockTable = process.env.AGENT_LOCK_TABLE;
+  if (!lockTable || !job.sprintId) return;
+  try {
+    await ddb.send(
+      new UpdateCommand({
+        TableName: lockTable,
+        Key: { sprintId: job.sprintId },
+        UpdateExpression: 'SET #s = :released, releasedAt = :now',
+        ExpressionAttributeNames: { '#s': 'status' },
+        ExpressionAttributeValues: { ':released': 'released', ':now': Date.now() },
+      }),
+    );
+    console.log(`[workspace-runner] Released dispatch lock for sprint=${job.sprintId}`);
+  } catch (e) {
+    // Non-fatal: a missed release self-heals via the lock's 8h TTL.
+    console.error('[workspace-runner] Failed to release dispatch lock:', e.message);
+  }
+}
+
 async function updateAgentRunStatus(job, status) {
   if (!job.sprintId || job.taskId) return; // only top-level agents have AgentRun nodes
   try {
@@ -1316,6 +1362,10 @@ async function runJob(job) {
   const status = exitCode === 0 ? 'completed' : 'failed';
   await saveStatus(job.executionId, job.agentType || 'inception', job.projectId, status);
   await updateAgentRunStatus(job, status).catch(() => {});
+  // Terminal completion: free the sprint's dispatch lock so the next queued job
+  // can dispatch (see releaseDispatchLock — every runJob exit is terminal under
+  // the in-process-blocking ask_question contract).
+  await releaseDispatchLock(job);
   console.log(`[workspace-runner] Job done (exit=${exitCode}, pushSucceeded=${pushSucceeded})`);
 
   await triggerOrchestratorIfConstructionTask(job, status, pushSucceeded, pushResults);

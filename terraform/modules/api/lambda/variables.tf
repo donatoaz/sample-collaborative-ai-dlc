@@ -135,37 +135,8 @@ variable "cors_allowed_origins" {
 }
 
 # ---------------------------------------------------------------------------
-# ECS / IAM scoping inputs for the agents-orchestrator role.
-#
-# The agents Lambda launches ECS Fargate tasks via RunTask and must pass the
-# task + execution roles to the ECS service. Exposing these ARNs as variables
-# lets us scope the IAM policy tightly (specific cluster, specific task-def
-# family, specific task/execution roles) instead of Resource = "*".
+# AgentCore dispatch IAM scoping input for the agents-orchestrator role.
 # ---------------------------------------------------------------------------
-
-variable "ecs_cluster_arn" {
-  description = "ARN of the ECS cluster used by agent tasks. Used as the ecs:cluster condition value to constrain RunTask/DescribeTasks/StopTask to this cluster only."
-  type        = string
-  default     = ""
-}
-
-variable "agent_task_definition_family_arn" {
-  description = "Family ARN (without revision) of the agent task definition. Used in IAM Resource as '<family_arn>:*' so RunTask can launch any revision of this specific family without a policy update per revision."
-  type        = string
-  default     = ""
-}
-
-variable "agent_task_role_arn" {
-  description = "ARN of the ECS task role passed to the agent container. Used to scope iam:PassRole so the Lambda can only pass this specific role."
-  type        = string
-  default     = ""
-}
-
-variable "agent_execution_role_arn" {
-  description = "ARN of the ECS execution role used by Fargate to pull images and write logs. Used to scope iam:PassRole."
-  type        = string
-  default     = ""
-}
 
 variable "agent_jobs_queue_arn" {
   description = "ARN of the FIFO agent jobs queue. Grants the agents-orchestrator role sqs:SendMessage so it can enqueue jobs in agentcore mode (Phase C). Empty = no grant."

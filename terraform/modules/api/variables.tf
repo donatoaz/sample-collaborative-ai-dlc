@@ -102,12 +102,6 @@ variable "discussions_lambda_name" {
   type = string
 }
 
-variable "state_machine_arn" {
-  description = "ARN of the agent workflow state machine"
-  type        = string
-  default     = ""
-}
-
 variable "enable_agents" {
   description = "Whether to enable agent API endpoints"
   type        = bool
@@ -172,30 +166,6 @@ variable "lambda_security_group_ids" {
   default     = []
 }
 
-variable "ecs_cluster_arn" {
-  description = "ARN of the ECS cluster for running agent tasks"
-  type        = string
-  default     = ""
-}
-
-variable "agent_task_definition_arn" {
-  description = "ARN of the unified agent ECS task definition"
-  type        = string
-  default     = ""
-}
-
-variable "agent_security_group_id" {
-  description = "Security group ID for agent ECS tasks"
-  type        = string
-  default     = ""
-}
-
-variable "agent_pool_table_name" {
-  description = "DynamoDB agent pool table name"
-  type        = string
-  default     = ""
-}
-
 variable "git_connections_table_name" {
   description = "DynamoDB table name for user GitHub connections"
   type        = string
@@ -206,24 +176,6 @@ variable "agent_outputs_table_name" {
   description = "DynamoDB agent outputs table name"
   type        = string
   default     = ""
-}
-
-variable "pool_size" {
-  description = "Number of warm pool workers"
-  type        = number
-  default     = 5
-}
-
-variable "ecr_repository_name" {
-  description = "ECR repository name for agents - used to resolve latest image version"
-  type        = string
-  default     = ""
-}
-
-variable "agent_image_tag" {
-  description = "Current agent Docker image tag, used as POOL_VERSION for the agents Lambda"
-  type        = string
-  default     = "unknown"
 }
 
 variable "cors_allowed_origins" {
@@ -262,13 +214,7 @@ variable "websocket_api_endpoint_https" {
   default     = ""
 }
 
-# --- AgentCore dispatch layer (Phase C) ---
-
-variable "agent_dispatch_mode" {
-  description = "Agent dispatch mode wired into the agents lambda: 'ecs' (warm pool, default) or 'agentcore' (enqueue to FIFO jobs queue)"
-  type        = string
-  default     = "ecs"
-}
+# --- AgentCore dispatch layer ---
 
 variable "agent_jobs_queue_url" {
   description = "URL of the FIFO agent jobs queue the agents lambda enqueues to in agentcore mode"

@@ -311,41 +311,11 @@ resource "aws_iam_role_policy" "agents_orchestrator" {
         Effect   = "Allow"
         Action   = ["ssm:GetParameter"]
         Resource = "arn:${local.partition}:ssm:${data.aws_region.current.id}:${data.aws_caller_identity.current.account_id}:parameter/${var.project_name}/${var.environment}/git-token/*"
-      },
-      {
-        Effect   = "Allow"
-        Action   = ["ecs:RunTask"]
-        Resource = "${var.agent_task_definition_family_arn}:*"
-        Condition = {
-          ArnEquals = {
-            "ecs:cluster" = var.ecs_cluster_arn
-          }
-        }
-      },
-      {
-        Effect   = "Allow"
-        Action   = ["ecs:DescribeTasks", "ecs:StopTask"]
-        Resource = "arn:${local.partition}:ecs:${data.aws_region.current.id}:${data.aws_caller_identity.current.account_id}:task/*/*"
-        Condition = {
-          ArnEquals = {
-            "ecs:cluster" = var.ecs_cluster_arn
-          }
-        }
-      },
-      {
-        Effect   = "Allow"
-        Action   = ["iam:PassRole"]
-        Resource = compact([var.agent_task_role_arn, var.agent_execution_role_arn])
-        Condition = {
-          StringEquals = {
-            "iam:PassedToService" = "ecs-tasks.${local.dns_suffix}"
-          }
-        }
       }
       ],
-      # AgentCore dispatch (Phase C): enqueue jobs onto the FIFO jobs queue when
-      # AGENT_DISPATCH_MODE=agentcore. Emitted only when the queue ARN is wired,
-      # so the grant stays least-privilege and absent in pure-ECS deployments.
+      # AgentCore dispatch: enqueue jobs onto the FIFO jobs queue. The ECS warm
+      # pool (RunTask / DescribeTasks / StopTask / PassRole) was removed in
+      # Phase E — the agents lambda only ever enqueues now.
       var.agent_jobs_queue_arn != "" ? [
         {
           Effect   = "Allow"

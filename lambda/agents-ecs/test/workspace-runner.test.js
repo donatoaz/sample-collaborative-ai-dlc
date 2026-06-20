@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -9,6 +9,8 @@ import {
   buildPrompt,
   getRepoUrlForDir,
 } from '../workspace-runner.js';
+
+const src = readFileSync(new URL('../workspace-runner.js', import.meta.url), 'utf8');
 
 // workspace-runner.js mirrors pool-worker.js's per-job lifecycle (clone → build
 // prompt → spawn acp-client → push) for the AgentCore path. The clone step must
@@ -116,5 +118,34 @@ describe('workspace-runner getRepoUrlForDir', () => {
   it('derives owner/repo from the subdir in multi-repo mode', () => {
     const job = { gitRepos: [{ url: 'o/ui' }, { url: 'o/api' }] };
     expect(getRepoUrlForDir(job, '/workspace/o/api')).toBe('o/api');
+  });
+});
+
+// Per-sprint dispatch-lock release (Phase E). releaseDispatchLock is not exported
+// (it closes over the module DDB client), so — like the agents-ecs CJS wiring —
+// it is pinned at the source level. The contract that matters for correctness:
+// the lock is released ONLY at the proven-terminal point in runJob (after the
+// status writes), keyed on job.sprintId, setting status='released'.
+describe('workspace-runner dispatch-lock release (AgentCore terminal completion)', () => {
+  it('releases the lock keyed on sprintId, setting status=released', () => {
+    expect(src).toMatch(/async function releaseDispatchLock\(job\)/);
+    const fn = src.slice(
+      src.indexOf('async function releaseDispatchLock('),
+      src.indexOf('async function updateAgentRunStatus('),
+    );
+    expect(fn).toMatch(/process\.env\.AGENT_LOCK_TABLE/);
+    expect(fn).toMatch(/Key:\s*\{\s*sprintId:\s*job\.sprintId\s*\}/);
+    expect(fn).toMatch(/':released':\s*'released'/);
+    // No-op when the table or sprintId is absent (a missed release self-heals via TTL).
+    expect(fn).toMatch(/if \(!lockTable \|\| !job\.sprintId\) return;/);
+  });
+
+  it('calls releaseDispatchLock only after the terminal status writes in runJob', () => {
+    const runJob = src.slice(src.indexOf('async function runJob(job)'), src.length);
+    const release = runJob.indexOf('await releaseDispatchLock(job)');
+    expect(release).toBeGreaterThan(-1);
+    // Release comes AFTER saveStatus + updateAgentRunStatus (the run is terminal).
+    expect(runJob.indexOf('await saveStatus(')).toBeLessThan(release);
+    expect(runJob.indexOf('await updateAgentRunStatus(')).toBeLessThan(release);
   });
 });

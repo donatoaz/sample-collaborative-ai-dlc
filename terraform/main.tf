@@ -140,7 +140,6 @@ module "lambda" {
     module.dynamodb.notifications_table_arn,
     module.dynamodb.agent_questions_table_arn,
     module.dynamodb.yjs_documents_table_arn,
-    module.dynamodb.agent_pool_table_arn,
     module.dynamodb.agent_outputs_table_arn,
     module.dynamodb.graph_table_arn
   ]
@@ -156,7 +155,6 @@ module "lambda" {
   jira_oauth_secret_name         = module.git.jira_oauth_secret_name
   jira_oauth_secret_arn          = module.git.jira_oauth_secret_arn
   jira_redirect_uri              = "https://${module.frontend.cloudfront_domain_name}/trackers/callback/jira-cloud"
-  state_machine_arn              = "arn:${local.partition}:states:${var.aws_region}:${data.aws_caller_identity.current.account_id}:stateMachine:${var.project_name}-agent-workflow-${var.environment}"
   agent_questions_table_name     = module.dynamodb.agent_questions_table_name
   agent_questions_table_arn      = module.dynamodb.agent_questions_table_arn
   graph_table_name               = module.dynamodb.graph_table_name
@@ -177,14 +175,8 @@ module "lambda" {
   websocket_api_endpoint_https     = replace(module.realtime.websocket_api_endpoint, "wss://", "https://")
   websocket_execution_arn          = module.realtime.websocket_execution_arn
 
-  # IAM scoping inputs for the agents-orchestrator role (ECS RunTask / PassRole).
-  ecs_cluster_arn                  = module.compute.cluster_arn
-  agent_task_definition_family_arn = module.agents.agent_task_definition_family_arn
-  agent_task_role_arn              = module.agents.agent_task_role_arn
-  agent_execution_role_arn         = module.agents.agent_execution_role_arn
-
-  # AgentCore dispatch (Phase C): grant the agents-orchestrator role
-  # sqs:SendMessage on the FIFO jobs queue so it can enqueue in agentcore mode.
+  # AgentCore dispatch: grant the agents-orchestrator role sqs:SendMessage on the
+  # FIFO jobs queue so it can enqueue jobs (the only dispatch path now).
   agent_jobs_queue_arn = module.orchestration.agent_jobs_queue_arn
 }
 
@@ -227,18 +219,11 @@ module "api" {
   trackers_lambda_name              = module.lambda.trackers_lambda_name
   cognito_users_lambda_invoke_arn   = module.lambda.cognito_users_lambda_invoke_arn
   cognito_users_lambda_name         = module.lambda.cognito_users_lambda_name
-  state_machine_arn                 = module.orchestration.state_machine_arn
   agent_questions_table_name        = module.dynamodb.agent_questions_table_name
   agent_outputs_table_name          = module.dynamodb.agent_outputs_table_name
   agents_lambda_role_arn            = module.lambda.agents_orchestrator_role_arn
   private_subnet_ids                = module.networking.private_subnet_ids
   lambda_security_group_ids         = [module.lambda.lambda_security_group_id]
-  ecs_cluster_arn                   = module.compute.cluster_arn
-  agent_task_definition_arn         = module.agents.agent_task_definition_arn
-  agent_security_group_id           = module.agents.agent_security_group_id
-  agent_pool_table_name             = module.dynamodb.agent_pool_table_name
-  ecr_repository_name               = module.agents.ecr_repository_name
-  agent_image_tag                   = module.agents.agent_image_tag
   git_connections_table_name        = module.git.git_connections_table_name
   cors_allowed_origins              = "https://${module.frontend.cloudfront_domain_name},http://localhost:5173"
   cloudfront_origin_secret          = module.frontend.cloudfront_origin_secret
@@ -249,9 +234,8 @@ module "api" {
   connections_table_name       = module.dynamodb.connections_table_name
   websocket_api_endpoint_https = replace(module.realtime.websocket_api_endpoint, "wss://", "https://")
 
-  # AgentCore dispatch (Phase C): wire the flag + queue URL into the agents
-  # lambda so it can enqueue jobs in agentcore mode (default 'ecs' = no change).
-  agent_dispatch_mode  = var.agent_dispatch_mode
+  # AgentCore dispatch: the agents lambda enqueues every job onto the FIFO jobs
+  # queue (the only dispatch path now).
   agent_jobs_queue_url = module.orchestration.agent_jobs_queue_url
 }
 
@@ -289,19 +273,6 @@ module "yjs_server" {
   build_after = module.agents.agent_image_uri
 }
 
-# ECS Cluster for Agents
-module "compute" {
-  source = "./modules/compute"
-
-  project_name = var.project_name
-  environment  = var.environment
-
-  tags = {
-    Environment = var.environment
-    Project     = var.project_name
-  }
-}
-
 # Agent Questions (submit question Lambda - needed before agents)
 module "agent_questions" {
   source = "./modules/agent-questions"
@@ -330,8 +301,6 @@ module "agents" {
   project_name                = var.project_name
   environment                 = var.environment
   aws_region                  = var.aws_region
-  vpc_id                      = module.networking.vpc_id
-  private_subnet_ids          = module.networking.private_subnet_ids
   artifacts_bucket_name       = module.s3.artifacts_bucket_name
   artifacts_bucket_arn        = module.s3.artifacts_bucket_arn
   code_snapshots_bucket_name  = module.s3.code_snapshots_bucket_name
@@ -348,19 +317,20 @@ module "agents" {
   connections_table_arn       = module.dynamodb.connections_table_arn
   websocket_endpoint          = replace(module.realtime.websocket_api_endpoint, "wss://", "https://")
   websocket_execution_arn     = module.realtime.websocket_execution_arn
-  ecs_cluster_arn             = module.compute.cluster_arn
-  agent_pool_table_name       = module.dynamodb.agent_pool_table_name
-  agent_pool_table_arn        = module.dynamodb.agent_pool_table_arn
   graph_table_name            = module.dynamodb.graph_table_name
   graph_table_arn             = module.dynamodb.graph_table_arn
   # Discussion assist locks
   discussion_locks_table_name = module.dynamodb.discussion_locks_table_name
   discussion_locks_table_arn  = module.dynamodb.discussion_locks_table_arn
-  agents_lambda_name          = "${var.project_name}-agents-${var.environment}"
-  agents_lambda_arn           = "arn:${local.partition}:lambda:${var.aws_region}:${data.aws_caller_identity.current.account_id}:function:${var.project_name}-agents-${var.environment}"
-  create_pr_lambda_name       = module.orchestration.create_pr_lambda_name
-  create_pr_lambda_arn        = module.orchestration.create_pr_lambda_arn
-  kiro_model                  = "claude-opus-4.6"
+  # Per-sprint dispatch lock — the AgentCore runtime releases it on terminal
+  # completion (Phase E lock-release wiring).
+  agent_locks_table_name = module.dynamodb.agent_locks_table_name
+  agent_locks_table_arn  = module.dynamodb.agent_locks_table_arn
+  agents_lambda_name     = "${var.project_name}-agents-${var.environment}"
+  agents_lambda_arn      = "arn:${local.partition}:lambda:${var.aws_region}:${data.aws_caller_identity.current.account_id}:function:${var.project_name}-agents-${var.environment}"
+  create_pr_lambda_name  = module.orchestration.create_pr_lambda_name
+  create_pr_lambda_arn   = module.orchestration.create_pr_lambda_arn
+  kiro_model             = "claude-opus-4.6"
 
   # Bedrock model pinning for claude and opencode drivers.
   bedrock_model = var.bedrock_model
@@ -379,33 +349,24 @@ module "agents" {
 module "orchestration" {
   source = "./modules/orchestration"
 
-  project_name                     = var.project_name
-  environment                      = var.environment
-  aws_region                       = var.aws_region
-  ecs_cluster_arn                  = module.compute.cluster_arn
-  private_subnet_ids               = module.networking.private_subnet_ids
-  agent_security_group_id          = module.agents.agent_security_group_id
-  agent_execution_role_arn         = module.agents.agent_execution_role_arn
-  agent_task_role_arn              = module.agents.agent_task_role_arn
-  agent_task_definition_arn        = module.agents.agent_task_definition_arn
-  agent_task_definition_family_arn = module.agents.agent_task_definition_family_arn
-  agent_questions_table_name       = module.dynamodb.agent_questions_table_name
-  agent_questions_table_arn        = module.dynamodb.agent_questions_table_arn
-  graph_table_name                 = module.dynamodb.graph_table_name
-  graph_table_arn                  = module.dynamodb.graph_table_arn
-  agent_outputs_table_name         = module.dynamodb.agent_outputs_table_name
-  agent_outputs_table_arn          = module.dynamodb.agent_outputs_table_arn
-  connections_table_name           = module.dynamodb.connections_table_name
-  connections_table_arn            = module.dynamodb.connections_table_arn
-  websocket_api_endpoint           = module.realtime.websocket_api_endpoint
-  websocket_execution_arn          = module.realtime.websocket_execution_arn
+  project_name               = var.project_name
+  environment                = var.environment
+  aws_region                 = var.aws_region
+  agent_questions_table_name = module.dynamodb.agent_questions_table_name
+  agent_questions_table_arn  = module.dynamodb.agent_questions_table_arn
+  graph_table_name           = module.dynamodb.graph_table_name
+  graph_table_arn            = module.dynamodb.graph_table_arn
+  agent_outputs_table_name   = module.dynamodb.agent_outputs_table_name
+  agent_outputs_table_arn    = module.dynamodb.agent_outputs_table_arn
+  connections_table_name     = module.dynamodb.connections_table_name
+  connections_table_arn      = module.dynamodb.connections_table_arn
+  websocket_api_endpoint     = module.realtime.websocket_api_endpoint
+  websocket_execution_arn    = module.realtime.websocket_execution_arn
 
-  # AgentCore dispatch layer (Phase C) + runtime resource (Phase D).
-  # agent_dispatch_mode defaults to 'ecs' (warm pool unchanged); the cutover to
-  # 'agentcore' happens in Phase E or via tfvars. The runtime ARN now flows from
-  # the agents module's aws_bedrockagentcore_agent_runtime resource (single
-  # source of truth) into the dispatcher's AGENT_RUNTIME_ARN env +
-  # InvokeAgentRuntime IAM — the root var.agent_runtime_arn is retired (Phase D).
+  # AgentCore dispatch layer + runtime resource. The runtime ARN flows from the
+  # agents module's aws_bedrockagentcore_agent_runtime resource (single source of
+  # truth) into the dispatcher's AGENT_RUNTIME_ARN env + InvokeAgentRuntime IAM.
+  # agent_dispatch_mode gates the answer-question resume trigger (AgentCore-only).
   agent_locks_table_name = module.dynamodb.agent_locks_table_name
   agent_locks_table_arn  = module.dynamodb.agent_locks_table_arn
   agent_dispatch_mode    = var.agent_dispatch_mode

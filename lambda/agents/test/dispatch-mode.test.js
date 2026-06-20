@@ -1,24 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 
-// The agents lambda is CommonJS and pulls in 6 ./shared/* modules plus the ECS /
-// SQS SDK clients, none of which resolve in the test sandbox (deps are installed
-// at deploy via npm_requirements; ./shared is copied in by terraform). So — like
-// the other CJS entrypoints in this repo (see lambda/agents-ecs/test) — the
-// Phase C dispatch-mode wiring is pinned at the source level. This guards the
-// two invariants that matter for the migration:
-//   1. AGENT_DISPATCH_MODE=agentcore enqueues the (identical) job and skips the
-//      ECS warm-pool machinery.
-//   2. The 'ecs' (default) path is unchanged — the pool functions still exist.
+// The agents lambda is CommonJS and pulls in 6 ./shared/* modules plus the SQS /
+// DynamoDB SDK clients, none of which resolve in the test sandbox (deps are
+// installed at deploy via npm_requirements; ./shared is copied in by terraform).
+// So — like the other CJS entrypoints in this repo (see lambda/agents-ecs/test) —
+// the dispatch wiring is pinned at the source level. Phase E decommissioned the
+// ECS warm pool: dispatch is now AgentCore-only (enqueue to the FIFO queue), and
+// the pool admin endpoints became serverless no-ops. These tests guard that the
+// pool path is gone and that the endpoints the frontend still calls don't error.
 const src = readFileSync(new URL('../index.js', import.meta.url), 'utf8');
 
-describe('agents producer — AGENT_DISPATCH_MODE wiring', () => {
-  it('reads AGENT_DISPATCH_MODE defaulting to ecs', () => {
-    expect(src).toMatch(
-      /AGENT_DISPATCH_MODE\s*=\s*process\.env\.AGENT_DISPATCH_MODE\s*\|\|\s*'ecs'/,
-    );
-  });
-
+describe('agents producer — AgentCore-only dispatch (Phase E)', () => {
   it('defines enqueueJob using the SQS SendMessageCommand', () => {
     expect(src).toContain(
       "const { SQSClient, SendMessageCommand } = require('@aws-sdk/client-sqs')",
@@ -29,46 +22,71 @@ describe('agents producer — AGENT_DISPATCH_MODE wiring', () => {
   it('serializes per sprint (MessageGroupId) and dedupes per execution (MessageDeduplicationId)', () => {
     const enqueue = src.slice(
       src.indexOf('async function enqueueJob('),
-      src.indexOf('// --- Task Pool Logic ---'),
+      src.indexOf('async function enqueueJob(') + 600,
     );
     expect(enqueue).toMatch(/MessageGroupId:\s*job\.sprintId/);
     expect(enqueue).toMatch(/MessageDeduplicationId:\s*job\.executionId/);
     expect(enqueue).toMatch(/QueueUrl:\s*AGENT_JOBS_QUEUE_URL/);
   });
 
-  it('the agentcore branch enqueues the job and skips the pool machinery', () => {
-    // The agentcore branch must call enqueueJob and NOT fall into findIdleWorkers
-    // / launchPoolWorker (those run only in the else/ecs path).
-    const dispatch = src.slice(
-      src.indexOf("if (AGENT_DISPATCH_MODE === 'agentcore')"),
-      src.indexOf('ensurePoolSize().catch(() => {});'),
-    );
-    expect(dispatch).toMatch(/await enqueueJob\(job\)/);
-    expect(dispatch).toMatch(/taskArn = executionId/);
-    // The pool calls live in the else block, after the agentcore branch closes.
-    expect(dispatch).toMatch(/} else {/);
-    expect(dispatch.indexOf('await enqueueJob(job)')).toBeLessThan(dispatch.indexOf('} else {'));
+  it('dispatch unconditionally enqueues the job (no dispatch-mode branch, no pool fallback)', () => {
+    // The single dispatch path is: build the job, enqueueJob, taskArn = executionId.
+    expect(src).toMatch(/await enqueueJob\(job\)/);
+    expect(src).toMatch(/const taskArn = executionId/);
+    // No mode gate and no pool fallback remain.
+    expect(src).not.toMatch(/AGENT_DISPATCH_MODE/);
+    expect(src).not.toMatch(/} else {[\s\S]*findIdleWorkers/);
   });
 
-  it('keeps the ECS warm-pool functions intact for the flag-off path / Phase E', () => {
-    // The constraint is additive: none of these may be removed in Phase C.
-    for (const fn of [
-      'async function findIdleWorkers(',
-      'async function assignJobToWorker(',
-      'async function launchPoolWorker(',
-      'async function ensurePoolSize(',
+  it('builds the job blob before dispatching it', () => {
+    expect(src.indexOf('const job = {')).toBeLessThan(src.indexOf('await enqueueJob(job)'));
+  });
+
+  it('removes the ECS warm-pool machinery and the RunTask path', () => {
+    // None of the pool functions or the ECS client/RunTask path may survive.
+    for (const dead of [
+      'findIdleWorkers',
+      'assignJobToWorker',
+      'launchPoolWorker',
+      'ensurePoolSize',
+      'cleanupStaleWorkers',
+      'getTaskStatus',
+      'collectWorkerAuthError',
+      'POOL_TABLE',
+      'RunTaskCommand',
+      'ECSClient',
     ]) {
-      expect(src).toContain(fn);
+      expect(src).not.toContain(dead);
     }
-    // The ECS RunTask path is preserved.
-    expect(src).toMatch(/new RunTaskCommand\(/);
   });
 
-  it('builds the job blob identically regardless of dispatch mode', () => {
-    // The job object is constructed once, before the dispatch branch — so both
-    // paths send byte-identical blobs.
-    expect(src.indexOf('const job = {')).toBeLessThan(
-      src.indexOf("if (AGENT_DISPATCH_MODE === 'agentcore')"),
+  it('GET /agents/capabilities returns the static AgentCore CLI list', () => {
+    // No live pool to scan — capabilities are the CLIs baked into the image.
+    expect(src).toMatch(/const AGENTCORE_CLIS = \['claude', 'opencode', 'kiro'\]/);
+    const cap = src.slice(
+      src.indexOf("path.endsWith('/capabilities')"),
+      src.indexOf("path.endsWith('/capabilities')") + 300,
     );
+    expect(cap).toMatch(/available:\s*\[\.\.\.AGENTCORE_CLIS\]/);
+    expect(cap).toMatch(/runtimeModelOverride:\s*RUNTIME_MODEL_OVERRIDE/);
+  });
+
+  it('GET /agents/pool returns an empty serverless pool (200, never 500)', () => {
+    const pool = src.slice(
+      src.indexOf("path.endsWith('/pool') && !workerId"),
+      src.indexOf("path.endsWith('/pool') && !workerId") + 200,
+    );
+    expect(pool).toMatch(/workers:\s*\[\]/);
+    expect(pool).toMatch(/currentVersion:\s*'agentcore'/);
+    expect(pool).toMatch(/poolSize:\s*0/);
+  });
+
+  it('pool warm/recycle/delete are 200 no-ops (the Admin page must not error)', () => {
+    const noop = src.slice(
+      src.indexOf("(path.endsWith('/pool/warm')"),
+      src.indexOf("(path.endsWith('/pool/warm')") + 400,
+    );
+    expect(noop).toMatch(/ok:\s*true/);
+    expect(noop).toMatch(/AgentCore is serverless \(scale-to-zero\); no pool to manage\./);
   });
 });

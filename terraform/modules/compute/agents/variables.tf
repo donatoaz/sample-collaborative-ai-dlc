@@ -13,15 +13,6 @@ variable "aws_region" {
   type        = string
 }
 
-variable "vpc_id" {
-  description = "VPC ID"
-  type        = string
-}
-
-variable "private_subnet_ids" {
-  description = "Private subnet IDs for agent tasks"
-  type        = list(string)
-}
 
 variable "artifacts_bucket_name" {
   description = "S3 bucket name for artifacts"
@@ -114,24 +105,6 @@ variable "websocket_execution_arn" {
   default     = ""
 }
 
-variable "ecs_cluster_arn" {
-  description = "ARN of the ECS cluster to run agent tasks"
-  type        = string
-  default     = ""
-}
-
-variable "agent_pool_table_name" {
-  description = "DynamoDB agent pool table name"
-  type        = string
-  default     = ""
-}
-
-variable "agent_pool_table_arn" {
-  description = "DynamoDB agent pool table ARN"
-  type        = string
-  default     = ""
-}
-
 variable "graph_table_name" {
   description = "DynamoDB graph store table name (Phase 1 of the Neptune to DynamoDB migration; consumed by the MCP graph server)"
   type        = string
@@ -139,15 +112,23 @@ variable "graph_table_name" {
 }
 
 variable "graph_table_arn" {
-  description = "DynamoDB graph store table ARN (scoped IAM permission for the agent ECS task role)"
+  description = "DynamoDB graph store table ARN (scoped IAM permission for the AgentCore runtime exec role)"
   type        = string
   default     = ""
 }
 
-variable "pool_size" {
-  description = "Number of warm pool workers to keep running"
-  type        = number
-  default     = 5
+# Per-sprint dispatch lock (agent-locks table). The AgentCore runtime releases
+# the lock on terminal completion (workspace-runner releaseDispatchLock).
+variable "agent_locks_table_name" {
+  description = "DynamoDB agent-locks (dispatch lock) table name"
+  type        = string
+  default     = ""
+}
+
+variable "agent_locks_table_arn" {
+  description = "DynamoDB agent-locks (dispatch lock) table ARN (scoped UpdateItem for the AgentCore runtime exec role)"
+  type        = string
+  default     = ""
 }
 
 variable "tags" {
