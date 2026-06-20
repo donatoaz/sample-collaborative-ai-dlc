@@ -23,21 +23,6 @@ variable "private_subnet_ids" {
   type        = list(string)
 }
 
-variable "neptune_endpoint" {
-  description = "Neptune cluster endpoint"
-  type        = string
-}
-
-variable "neptune_cluster_arn" {
-  description = "Neptune cluster ARN"
-  type        = string
-}
-
-variable "neptune_cluster_resource_id" {
-  description = "Neptune cluster resource ID for IAM DB authentication"
-  type        = string
-}
-
 variable "artifacts_bucket_name" {
   description = "S3 bucket name for artifacts"
   type        = string

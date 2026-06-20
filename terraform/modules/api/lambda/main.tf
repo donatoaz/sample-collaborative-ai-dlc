@@ -6,9 +6,6 @@ locals {
   partition  = data.aws_partition.current.partition
   dns_suffix = data.aws_partition.current.dns_suffix
 
-  # Neptune IAM resource ARN (scoped to the specific cluster only)
-  neptune_resource_arn = "arn:${local.partition}:neptune-db:${data.aws_region.current.id}:${data.aws_caller_identity.current.account_id}:${var.neptune_cluster_resource_id}/*"
-
   # Reusable assume-role policy for Lambda services
   lambda_assume_role_policy = jsonencode({
     Version = "2012-10-17"
@@ -19,22 +16,9 @@ locals {
     }]
   })
 
-  # Neptune CRUD permissions (12 read/write Lambdas)
-  neptune_statement = {
-    Effect = "Allow"
-    Action = [
-      "neptune-db:ReadDataViaQuery",
-      "neptune-db:WriteDataViaQuery",
-      "neptune-db:DeleteDataViaQuery",
-      "neptune-db:connect"
-    ]
-    Resource = local.neptune_resource_arn
-  }
-
-  # Graph table CRUD permissions (Phase 1 of the Neptune to DynamoDB migration).
-  # Additive: the graph-using REST Lambdas keep their Neptune access; this grants
-  # read/write on the new adjacency-list table and its GSIs so application code
-  # can later cut over. Emitted only when a graph table ARN is supplied.
+  # Graph table CRUD permissions — the graph-using REST Lambdas read/write the
+  # adjacency-list table (the DynamoDB store that replaced Neptune) and its GSIs.
+  # Emitted only when a graph table ARN is supplied.
   graph_statement = var.graph_table_arn != "" ? [
     {
       Effect = "Allow"
@@ -62,7 +46,9 @@ locals {
 # =============================================================================
 
 # -----------------------------------------------------------------------------
-# Role 1: neptune-reader (10 Lambdas, pure Neptune CRUD)
+# Role 1: neptune-reader (10 Lambdas, graph store CRUD). Role name retained
+# across the Neptune -> DynamoDB cutover to avoid churning deployed roles; the
+# grants are now DynamoDB graph-table CRUD (local.graph_statement) only.
 # Lambdas: users, sprints, requirements, user-stories,
 #          code-files, reviews, sprint-graph, general-info, timeline-events,
 #          purge-neptune
@@ -83,13 +69,12 @@ resource "aws_iam_role_policy_attachment" "neptune_reader_vpc" {
 }
 
 resource "aws_iam_role_policy" "neptune_reader" {
-  name = "neptune-access"
+  name = "graph-access"
   role = aws_iam_role.neptune_reader.id
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = concat(
       [
-        local.neptune_statement,
         {
           Effect   = "Allow"
           Action   = ["dynamodb:GetItem"]
@@ -121,13 +106,12 @@ resource "aws_iam_role_policy_attachment" "neptune_questions_vpc" {
 }
 
 resource "aws_iam_role_policy" "neptune_questions" {
-  name = "neptune-and-questions-table"
+  name = "graph-and-questions-table"
   role = aws_iam_role.neptune_questions.id
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = concat(
       [
-        local.neptune_statement,
         {
           Effect   = "Allow"
           Action   = ["dynamodb:GetItem", "dynamodb:UpdateItem"]
@@ -141,7 +125,7 @@ resource "aws_iam_role_policy" "neptune_questions" {
 
 # -----------------------------------------------------------------------------
 # Role 3: github-connector (1 Lambda — github)
-# OAuth callback + token storage; no Neptune, no ECS, no Cognito.
+# OAuth callback + token storage; no graph store, no ECS, no Cognito.
 # -----------------------------------------------------------------------------
 resource "aws_iam_role" "github_connector" {
   name               = "${var.project_name}-github-connector-${var.environment}"
@@ -183,10 +167,11 @@ resource "aws_iam_role_policy" "github_connector" {
 
 # -----------------------------------------------------------------------------
 # Role 3b: trackers (1 Lambda — trackers)
-# Provider-agnostic tracker integration. Needs Neptune (project + binding
-# lookups), DDB read/delete on git-connections + tracker-connections, and
-# SSM read/delete on git-token params (for github-issues token resolution
-# and disconnect). Phase 3 will add Secrets Manager scope for Jira OAuth.
+# Provider-agnostic tracker integration. Needs DDB read/delete on
+# git-connections + tracker-connections and SSM read/delete on git-token params
+# (for github-issues token resolution and disconnect). Phase 3 will add Secrets
+# Manager scope for Jira OAuth. Project + binding lookups now go through the
+# DynamoDB graph store the agent owns, so this role no longer touches Neptune.
 # -----------------------------------------------------------------------------
 resource "aws_iam_role" "trackers" {
   name               = "${var.project_name}-trackers-${var.environment}"
@@ -210,7 +195,6 @@ resource "aws_iam_role_policy" "trackers" {
     Version = "2012-10-17"
     Statement = concat(
       [
-        local.neptune_statement,
         {
           Effect = "Allow"
           Action = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem", "dynamodb:Query", "dynamodb:Scan"]
@@ -286,7 +270,7 @@ resource "aws_iam_role_policy" "cognito_reader" {
 
 # -----------------------------------------------------------------------------
 # Role 5: agents-orchestrator (1 Lambda — agents)
-# Superset role: Neptune + multiple DynamoDB tables + SSM agent-settings +
+# Superset role: multiple DynamoDB tables + SSM agent-settings +
 # ECS RunTask/DescribeTasks/StopTask (scoped to this cluster and the agent
 # task-definition family) + iam:PassRole (scoped to the two ECS task roles).
 # This is the most privileged Lambda role — intentionally isolated.
@@ -312,7 +296,6 @@ resource "aws_iam_role_policy" "agents_orchestrator" {
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = concat([
-      local.neptune_statement,
       {
         Effect = "Allow"
         Action = [
@@ -390,8 +373,9 @@ resource "aws_iam_role_policy" "agents_orchestrator" {
 }
 
 # -----------------------------------------------------------------------------
-# Role 6: neptune-artifacts (2 Lambdas — projects, tasks)
-# Neptune CRUD + S3 GetObject/PutObject on the artifacts bucket
+# Role 6: neptune-artifacts (2 Lambdas — projects, tasks). Role name retained
+# across the Neptune -> DynamoDB cutover to avoid churning deployed roles.
+# Graph store CRUD + S3 GetObject/PutObject on the artifacts bucket
 # (used to sign presigned URLs for steering-rule docs).
 # -----------------------------------------------------------------------------
 resource "aws_iam_role" "neptune_artifacts" {
@@ -410,13 +394,12 @@ resource "aws_iam_role_policy_attachment" "neptune_artifacts_vpc" {
 }
 
 resource "aws_iam_role_policy" "neptune_artifacts" {
-  name = "neptune-and-artifacts-bucket"
+  name = "graph-and-artifacts-bucket"
   role = aws_iam_role.neptune_artifacts.id
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = concat(
       [
-        local.neptune_statement,
         {
           Effect   = "Allow"
           Action   = ["s3:GetObject", "s3:PutObject"]
@@ -435,7 +418,7 @@ resource "aws_security_group" "lambda" {
   vpc_id      = var.vpc_id
 
   egress {
-    description = "Allow egress for AWS API calls (DynamoDB, Neptune, S3, Cognito, Bedrock) via VPC endpoints / NAT"
+    description = "Allow egress for AWS API calls (DynamoDB, S3, Cognito, Bedrock) via VPC endpoints / NAT"
     from_port   = 0
     to_port     = 0
     protocol    = "-1"
@@ -470,7 +453,6 @@ module "projects_lambda" {
   vpc_security_group_ids = [aws_security_group.lambda.id]
 
   environment_variables = {
-    NEPTUNE_ENDPOINT      = var.neptune_endpoint
     GRAPH_TABLE           = var.graph_table_name
     ENVIRONMENT           = var.environment
     CORS_ALLOWED_ORIGINS  = var.cors_allowed_origins
@@ -507,7 +489,6 @@ module "users_lambda" {
   vpc_security_group_ids = [aws_security_group.lambda.id]
 
   environment_variables = {
-    NEPTUNE_ENDPOINT     = var.neptune_endpoint
     GRAPH_TABLE          = var.graph_table_name
     ENVIRONMENT          = var.environment
     CORS_ALLOWED_ORIGINS = var.cors_allowed_origins
@@ -541,7 +522,6 @@ module "sprints_lambda" {
   vpc_security_group_ids = [aws_security_group.lambda.id]
 
   environment_variables = {
-    NEPTUNE_ENDPOINT     = var.neptune_endpoint
     GRAPH_TABLE          = var.graph_table_name
     ENVIRONMENT          = var.environment
     CORS_ALLOWED_ORIGINS = var.cors_allowed_origins
@@ -580,7 +560,6 @@ module "requirements_lambda" {
   vpc_security_group_ids = [aws_security_group.lambda.id]
 
   environment_variables = {
-    NEPTUNE_ENDPOINT     = var.neptune_endpoint
     GRAPH_TABLE          = var.graph_table_name
     ENVIRONMENT          = var.environment
     CORS_ALLOWED_ORIGINS = var.cors_allowed_origins
@@ -615,7 +594,6 @@ module "user_stories_lambda" {
   vpc_security_group_ids = [aws_security_group.lambda.id]
 
   environment_variables = {
-    NEPTUNE_ENDPOINT     = var.neptune_endpoint
     GRAPH_TABLE          = var.graph_table_name
     ENVIRONMENT          = var.environment
     CORS_ALLOWED_ORIGINS = var.cors_allowed_origins
@@ -649,7 +627,6 @@ module "tasks_lambda" {
   vpc_security_group_ids = [aws_security_group.lambda.id]
 
   environment_variables = {
-    NEPTUNE_ENDPOINT     = var.neptune_endpoint
     GRAPH_TABLE          = var.graph_table_name
     ENVIRONMENT          = var.environment
     CORS_ALLOWED_ORIGINS = var.cors_allowed_origins
@@ -684,7 +661,6 @@ module "code_files_lambda" {
   vpc_security_group_ids = [aws_security_group.lambda.id]
 
   environment_variables = {
-    NEPTUNE_ENDPOINT     = var.neptune_endpoint
     GRAPH_TABLE          = var.graph_table_name
     ENVIRONMENT          = var.environment
     CORS_ALLOWED_ORIGINS = var.cors_allowed_origins
@@ -719,7 +695,6 @@ module "reviews_lambda" {
   vpc_security_group_ids = [aws_security_group.lambda.id]
 
   environment_variables = {
-    NEPTUNE_ENDPOINT     = var.neptune_endpoint
     GRAPH_TABLE          = var.graph_table_name
     ENVIRONMENT          = var.environment
     CORS_ALLOWED_ORIGINS = var.cors_allowed_origins
@@ -755,7 +730,6 @@ module "questions_lambda" {
   vpc_security_group_ids = [aws_security_group.lambda.id]
 
   environment_variables = {
-    NEPTUNE_ENDPOINT      = var.neptune_endpoint
     GRAPH_TABLE           = var.graph_table_name
     ENVIRONMENT           = var.environment
     AGENT_QUESTIONS_TABLE = var.agent_questions_table_name
@@ -794,7 +768,6 @@ module "sprint_graph_lambda" {
   vpc_security_group_ids = [aws_security_group.lambda.id]
 
   environment_variables = {
-    NEPTUNE_ENDPOINT     = var.neptune_endpoint
     GRAPH_TABLE          = var.graph_table_name
     ENVIRONMENT          = var.environment
     CORS_ALLOWED_ORIGINS = var.cors_allowed_origins
@@ -829,7 +802,6 @@ module "general_info_lambda" {
   vpc_security_group_ids = [aws_security_group.lambda.id]
 
   environment_variables = {
-    NEPTUNE_ENDPOINT     = var.neptune_endpoint
     GRAPH_TABLE          = var.graph_table_name
     ENVIRONMENT          = var.environment
     CORS_ALLOWED_ORIGINS = var.cors_allowed_origins
@@ -871,9 +843,9 @@ module "github_lambda" {
 
 # Trackers Lambda — provider-agnostic tracker integration (issue #196).
 # Hosts the github-issues provider in Phase 2; Jira and others slot in later.
-# Needs Neptune (project + binding lookups), DDB on git-connections + tracker-
-# connections, and SSM decrypt on git-token params. The dedicated trackers
-# IAM role bundles all of these.
+# Needs DDB on git-connections + tracker-connections and SSM decrypt on
+# git-token params. Project + binding lookups go through the DynamoDB graph
+# store. The dedicated trackers IAM role bundles all of these.
 module "trackers_lambda" {
   source  = "terraform-aws-modules/lambda/aws"
   version = "~> 8.0"
@@ -900,7 +872,6 @@ module "trackers_lambda" {
   vpc_security_group_ids = [aws_security_group.lambda.id]
 
   environment_variables = {
-    NEPTUNE_ENDPOINT          = var.neptune_endpoint
     GIT_CONNECTIONS_TABLE     = var.git_connections_table_name
     TRACKER_CONNECTIONS_TABLE = var.tracker_connections_table_name
     GIT_TOKEN_SSM_PREFIX      = "${var.project_name}/${var.environment}/git-token"
@@ -940,7 +911,6 @@ module "timeline_events_lambda" {
   vpc_security_group_ids = [aws_security_group.lambda.id]
 
   environment_variables = {
-    NEPTUNE_ENDPOINT     = var.neptune_endpoint
     GRAPH_TABLE          = var.graph_table_name
     ENVIRONMENT          = var.environment
     CORS_ALLOWED_ORIGINS = var.cors_allowed_origins
@@ -949,7 +919,7 @@ module "timeline_events_lambda" {
 
 # -----------------------------------------------------------------------------
 # Role: discussions (1 Lambda — discussions)
-# Neptune CRUD + read access to the realtime doc-token secret (issues HMAC
+# Graph store CRUD + read access to the realtime doc-token secret (issues HMAC
 # scope tokens after a membership check) + the discussion-locks / read-state
 # tables (creation + message guards) + connections-table fan-out
 # (server-driven discussion.message broadcasts) + a synchronous invoke of the
@@ -971,43 +941,45 @@ resource "aws_iam_role_policy_attachment" "discussions_vpc" {
 }
 
 resource "aws_iam_role_policy" "discussions" {
-  name = "neptune-doc-secret-locks-fanout"
+  name = "graph-doc-secret-locks-fanout"
   role = aws_iam_role.discussions.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [
-      local.neptune_statement,
-      {
-        Effect   = "Allow"
-        Action   = ["ssm:GetParameter"]
-        Resource = var.realtime_doc_secret_param_arn
-      },
-      {
-        Effect = "Allow"
-        Action = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem"]
-        Resource = [
-          var.discussion_locks_table_arn,
-          var.discussion_read_state_table_arn,
-        ]
-      },
-      {
-        Effect   = "Allow"
-        Action   = ["dynamodb:Query"]
-        Resource = ["${var.discussion_read_state_table_arn}", "${var.connections_table_arn}/index/*"]
-      },
-      {
-        Effect   = "Allow"
-        Action   = ["execute-api:ManageConnections"]
-        Resource = "${var.websocket_execution_arn}/*"
-      },
-      {
-        # Assist dispatch: synchronous invoke of the agents lambda with
-        # phase:'discussion' (assist runs as a pool-worker 'discussion' phase).
-        Effect   = "Allow"
-        Action   = ["lambda:InvokeFunction"]
-        Resource = "arn:${local.partition}:lambda:${data.aws_region.current.id}:${data.aws_caller_identity.current.account_id}:function:${var.project_name}-agents-${var.environment}"
-      }
-    ]
+    Statement = concat(
+      [
+        {
+          Effect   = "Allow"
+          Action   = ["ssm:GetParameter"]
+          Resource = var.realtime_doc_secret_param_arn
+        },
+        {
+          Effect = "Allow"
+          Action = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem"]
+          Resource = [
+            var.discussion_locks_table_arn,
+            var.discussion_read_state_table_arn,
+          ]
+        },
+        {
+          Effect   = "Allow"
+          Action   = ["dynamodb:Query"]
+          Resource = ["${var.discussion_read_state_table_arn}", "${var.connections_table_arn}/index/*"]
+        },
+        {
+          Effect   = "Allow"
+          Action   = ["execute-api:ManageConnections"]
+          Resource = "${var.websocket_execution_arn}/*"
+        },
+        {
+          # Assist dispatch: synchronous invoke of the agents lambda with
+          # phase:'discussion' (assist runs as a pool-worker 'discussion' phase).
+          Effect   = "Allow"
+          Action   = ["lambda:InvokeFunction"]
+          Resource = "arn:${local.partition}:lambda:${data.aws_region.current.id}:${data.aws_caller_identity.current.account_id}:function:${var.project_name}-agents-${var.environment}"
+        }
+      ],
+      local.graph_statement,
+    )
   })
 }
 
@@ -1038,7 +1010,6 @@ module "discussions_lambda" {
   vpc_security_group_ids = [aws_security_group.lambda.id]
 
   environment_variables = {
-    NEPTUNE_ENDPOINT      = var.neptune_endpoint
     ENVIRONMENT           = var.environment
     CORS_ALLOWED_ORIGINS  = var.cors_allowed_origins
     REALTIME_SECRET_PARAM = var.realtime_doc_secret_param_name
@@ -1085,7 +1056,8 @@ module "cognito_users_lambda" {
   }
 }
 
-# Purge Neptune Lambda (admin utility, invoked directly via CLI)
+# Purge Lambda (admin utility, invoked directly via CLI). Directory name
+# (purge-neptune) retained; it now scans + deletes the DynamoDB graph table.
 module "purge_neptune_lambda" {
   source  = "terraform-aws-modules/lambda/aws"
   version = "~> 8.0"
@@ -1112,7 +1084,6 @@ module "purge_neptune_lambda" {
   vpc_security_group_ids = [aws_security_group.lambda.id]
 
   environment_variables = {
-    NEPTUNE_ENDPOINT     = var.neptune_endpoint
     GRAPH_TABLE          = var.graph_table_name
     ENVIRONMENT          = var.environment
     CORS_ALLOWED_ORIGINS = var.cors_allowed_origins
@@ -1150,8 +1121,7 @@ module "migrate_tracker_fields_lambda" {
   vpc_security_group_ids = [aws_security_group.lambda.id]
 
   environment_variables = {
-    NEPTUNE_ENDPOINT = var.neptune_endpoint
-    ENVIRONMENT      = var.environment
+    ENVIRONMENT = var.environment
   }
 }
 

@@ -121,7 +121,7 @@ variable "agent_questions_table_name" {
 }
 
 variable "agents_lambda_role_arn" {
-  description = "ARN of the IAM role dedicated to the agents Lambda (agents-orchestrator). This role is the most privileged Lambda role (Neptune + multiple DDB tables + SSM agent-settings + ECS RunTask + IAM PassRole) and is intentionally isolated from the other 15 REST-API Lambdas."
+  description = "ARN of the IAM role dedicated to the agents Lambda (agents-orchestrator). This role is the most privileged Lambda role (multiple DDB tables + SSM agent-settings + ECS RunTask + IAM PassRole) and is intentionally isolated from the other 15 REST-API Lambdas."
   type        = string
   default     = ""
 }
@@ -170,12 +170,6 @@ variable "lambda_security_group_ids" {
   description = "Security group IDs for Lambda VPC config"
   type        = list(string)
   default     = []
-}
-
-variable "neptune_endpoint" {
-  description = "Neptune cluster endpoint"
-  type        = string
-  default     = ""
 }
 
 variable "ecs_cluster_arn" {

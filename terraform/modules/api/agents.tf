@@ -36,7 +36,6 @@ module "agents_lambda" {
     PRIVATE_SUBNET_IDS        = jsonencode(var.private_subnet_ids)
     AGENT_SECURITY_GROUP_ID   = var.agent_security_group_id
     QUESTIONS_TABLE           = var.agent_questions_table_name
-    NEPTUNE_ENDPOINT          = var.neptune_endpoint
     AGENT_OUTPUTS_TABLE       = var.agent_outputs_table_name
     GIT_CONNECTIONS_TABLE     = var.git_connections_table_name
     AGENT_SETTINGS_SSM_PREFIX = "/${var.project_name}/${var.environment}"

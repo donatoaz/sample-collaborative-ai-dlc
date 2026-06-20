@@ -98,32 +98,6 @@ output "yjs_documents_table_arn" {
   value       = module.dynamodb.yjs_documents_table_arn
 }
 
-# Neptune
-output "neptune_cluster_id" {
-  description = "Neptune cluster identifier"
-  value       = module.neptune.cluster_id
-}
-
-output "neptune_cluster_endpoint" {
-  description = "Neptune cluster endpoint"
-  value       = module.neptune.cluster_endpoint
-}
-
-output "neptune_cluster_reader_endpoint" {
-  description = "Neptune cluster reader endpoint"
-  value       = module.neptune.cluster_reader_endpoint
-}
-
-output "neptune_cluster_port" {
-  description = "Neptune cluster port"
-  value       = module.neptune.cluster_port
-}
-
-output "neptune_security_group_id" {
-  description = "Neptune security group ID"
-  value       = module.neptune.security_group_id
-}
-
 # API Gateway
 output "api_gateway_url" {
   description = "API Gateway URL"

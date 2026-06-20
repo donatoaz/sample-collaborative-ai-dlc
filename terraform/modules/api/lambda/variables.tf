@@ -18,21 +18,6 @@ variable "private_subnet_ids" {
   type        = list(string)
 }
 
-variable "neptune_endpoint" {
-  description = "Neptune cluster endpoint"
-  type        = string
-}
-
-variable "neptune_cluster_arn" {
-  description = "Neptune cluster ARN for IAM policy"
-  type        = string
-}
-
-variable "neptune_cluster_resource_id" {
-  description = "Neptune cluster resource ID for IAM auth"
-  type        = string
-}
-
 variable "dynamodb_table_arns" {
   description = "List of DynamoDB table ARNs for IAM policy"
   type        = list(string)

@@ -128,33 +128,14 @@ module "dynamodb" {
   }
 }
 
-# Neptune Graph Database
-module "neptune" {
-  source = "./modules/data/neptune"
-
-  name_prefix        = "${var.project_name}-${var.environment}"
-  vpc_id             = module.networking.vpc_id
-  vpc_cidr           = module.networking.vpc_cidr_block
-  private_subnet_ids = module.networking.private_subnet_ids
-  instance_class     = "db.t3.medium"
-
-  tags = {
-    Environment = var.environment
-    Project     = var.project_name
-  }
-}
-
 # Lambda CRUD Functions
 module "lambda" {
   source = "./modules/api/lambda"
 
-  project_name                = var.project_name
-  environment                 = var.environment
-  vpc_id                      = module.networking.vpc_id
-  private_subnet_ids          = module.networking.private_subnet_ids
-  neptune_endpoint            = module.neptune.cluster_endpoint
-  neptune_cluster_arn         = module.neptune.cluster_arn
-  neptune_cluster_resource_id = module.neptune.cluster_resource_id
+  project_name       = var.project_name
+  environment        = var.environment
+  vpc_id             = module.networking.vpc_id
+  private_subnet_ids = module.networking.private_subnet_ids
   dynamodb_table_arns = [
     module.dynamodb.sessions_table_arn,
     module.dynamodb.notifications_table_arn,
@@ -253,7 +234,6 @@ module "api" {
   agents_lambda_role_arn            = module.lambda.agents_orchestrator_role_arn
   private_subnet_ids                = module.networking.private_subnet_ids
   lambda_security_group_ids         = [module.lambda.lambda_security_group_id]
-  neptune_endpoint                  = module.neptune.cluster_endpoint
   ecs_cluster_arn                   = module.compute.cluster_arn
   agent_task_definition_arn         = module.agents.agent_task_definition_arn
   agent_security_group_id           = module.agents.agent_security_group_id
@@ -353,9 +333,6 @@ module "agents" {
   aws_region                  = var.aws_region
   vpc_id                      = module.networking.vpc_id
   private_subnet_ids          = module.networking.private_subnet_ids
-  neptune_endpoint            = module.neptune.cluster_endpoint
-  neptune_cluster_arn         = module.neptune.cluster_arn
-  neptune_cluster_resource_id = module.neptune.cluster_resource_id
   artifacts_bucket_name       = module.s3.artifacts_bucket_name
   artifacts_bucket_arn        = module.s3.artifacts_bucket_arn
   code_snapshots_bucket_name  = module.s3.code_snapshots_bucket_name

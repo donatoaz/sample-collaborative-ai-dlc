@@ -268,7 +268,7 @@ resource "aws_iam_role_policy_attachment" "agent_execution" {
   policy_arn = "arn:${local.partition}:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
 }
 
-# Task Role (Neptune, S3, DynamoDB, SSM, Secrets Manager access)
+# Task Role (S3, DynamoDB, SSM, Secrets Manager access)
 resource "aws_iam_role" "agent_task" {
   name = "${var.project_name}-agent-task-${var.environment}"
 
@@ -291,16 +291,6 @@ resource "aws_iam_role_policy" "agent_task" {
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
-      {
-        Effect = "Allow"
-        Action = [
-          "neptune-db:ReadDataViaQuery",
-          "neptune-db:WriteDataViaQuery",
-          "neptune-db:DeleteDataViaQuery",
-          "neptune-db:connect"
-        ]
-        Resource = "arn:${local.partition}:neptune-db:${data.aws_region.current.id}:${data.aws_caller_identity.current.account_id}:${var.neptune_cluster_resource_id}/*"
-      },
       {
         Effect   = "Allow"
         Action   = ["s3:GetObject", "s3:PutObject", "s3:ListBucket"]
@@ -332,9 +322,9 @@ resource "aws_iam_role_policy" "agent_task" {
           var.agent_pool_table_arn != "" ? "${var.agent_pool_table_arn}/index/*" : ""
         ])
       },
-      # Graph store (Phase 1 of the Neptune to DynamoDB migration). Additive: the
-      # MCP graph server keeps its Neptune access; this grants full adjacency-list
-      # CRUD on the graph table and its GSIs so the server can later cut over.
+      # Graph store: the MCP graph server reads/writes the adjacency-list graph
+      # table (the DynamoDB store that replaced Neptune). Full CRUD on the table
+      # and its GSIs.
       {
         Effect = "Allow"
         Action = [
@@ -446,7 +436,6 @@ resource "aws_ecs_task_definition" "agent" {
       { name = "POOL_MODE", value = "true" },
       { name = "POOL_TABLE", value = var.agent_pool_table_name },
       { name = "POOL_VERSION", value = local.agents_image_tag },
-      { name = "NEPTUNE_ENDPOINT", value = var.neptune_endpoint },
       { name = "GRAPH_TABLE", value = var.graph_table_name },
       { name = "ARTIFACTS_BUCKET", value = var.artifacts_bucket_name },
       { name = "CODE_SNAPSHOTS_BUCKET", value = var.code_snapshots_bucket_name },

@@ -89,16 +89,6 @@ resource "aws_iam_role_policy" "agentcore_task" {
     Version = "2012-10-17"
     Statement = [
       {
-        Effect = "Allow"
-        Action = [
-          "neptune-db:ReadDataViaQuery",
-          "neptune-db:WriteDataViaQuery",
-          "neptune-db:DeleteDataViaQuery",
-          "neptune-db:connect"
-        ]
-        Resource = "arn:${local.partition}:neptune-db:${data.aws_region.current.id}:${data.aws_caller_identity.current.account_id}:${var.neptune_cluster_resource_id}/*"
-      },
-      {
         Effect   = "Allow"
         Action   = ["s3:GetObject", "s3:PutObject", "s3:ListBucket"]
         Resource = [var.artifacts_bucket_arn, "${var.artifacts_bucket_arn}/*", var.code_snapshots_bucket_arn, "${var.code_snapshots_bucket_arn}/*"]
@@ -141,10 +131,24 @@ resource "aws_iam_role_policy" "agentcore_task" {
           var.graph_table_arn != "" ? "${var.graph_table_arn}/index/*" : ""
         ])
       },
+      # CloudWatch Logs: AgentCore writes container stdout to the MANAGED log
+      # group /aws/bedrock-agentcore/runtimes/<runtime-id>-DEFAULT (NOT a custom
+      # group), so the runtime must be able to create that group + stream on
+      # first invocation. Mirrors the grants on a working managed-runtime role.
+      {
+        Effect   = "Allow"
+        Action   = ["logs:CreateLogGroup", "logs:DescribeLogStreams"]
+        Resource = "arn:${local.partition}:logs:${data.aws_region.current.id}:${data.aws_caller_identity.current.account_id}:log-group:/aws/bedrock-agentcore/runtimes/*"
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["logs:DescribeLogGroups"]
+        Resource = "arn:${local.partition}:logs:${data.aws_region.current.id}:${data.aws_caller_identity.current.account_id}:log-group:*"
+      },
       {
         Effect   = "Allow"
         Action   = ["logs:CreateLogStream", "logs:PutLogEvents"]
-        Resource = "${aws_cloudwatch_log_group.agentcore.arn}:*"
+        Resource = "arn:${local.partition}:logs:${data.aws_region.current.id}:${data.aws_caller_identity.current.account_id}:log-group:/aws/bedrock-agentcore/runtimes/*:log-stream:*"
       },
       {
         Effect   = "Allow"
@@ -175,13 +179,10 @@ resource "aws_iam_role_policy" "agentcore_task" {
   })
 }
 
-# CloudWatch Log Group for the AgentCore runtime (separate from the ECS group).
-resource "aws_cloudwatch_log_group" "agentcore" {
-  name              = "/aws/bedrock-agentcore/${var.project_name}-agentcore-${var.environment}"
-  retention_in_days = var.environment == "prod" ? 30 : 7
-
-  tags = var.tags
-}
+# NOTE: no custom aws_cloudwatch_log_group here. AgentCore manages its own log
+# group (/aws/bedrock-agentcore/runtimes/<runtime-id>-DEFAULT) and creates it on
+# first invocation using the exec role's logs grants above. A custom group would
+# be unused (AgentCore ignores it) and was removed.
 
 # ---------------------------------------------------------------------------
 # The AgentCore runtime. container_uri = the Phase B ARM64 image.
@@ -240,7 +241,6 @@ resource "aws_bedrockagentcore_agent_runtime" "agent" {
   # the managed session storage mount. Sourced from the SAME vars/SSM params the
   # task def uses, so the two stay in lockstep.
   environment_variables = {
-    NEPTUNE_ENDPOINT              = var.neptune_endpoint
     GRAPH_TABLE                   = var.graph_table_name
     ARTIFACTS_BUCKET              = var.artifacts_bucket_name
     CODE_SNAPSHOTS_BUCKET         = var.code_snapshots_bucket_name
