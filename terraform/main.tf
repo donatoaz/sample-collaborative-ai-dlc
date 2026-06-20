@@ -132,10 +132,9 @@ module "dynamodb" {
 module "lambda" {
   source = "./modules/api/lambda"
 
-  project_name       = var.project_name
-  environment        = var.environment
-  vpc_id             = module.networking.vpc_id
-  private_subnet_ids = module.networking.private_subnet_ids
+  project_name = var.project_name
+  environment  = var.environment
+  vpc_id       = module.networking.vpc_id
   dynamodb_table_arns = [
     module.dynamodb.sessions_table_arn,
     module.dynamodb.notifications_table_arn,

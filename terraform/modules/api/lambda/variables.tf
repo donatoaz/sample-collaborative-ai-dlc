@@ -9,13 +9,8 @@ variable "environment" {
 }
 
 variable "vpc_id" {
-  description = "VPC ID for Lambda functions"
+  description = "VPC ID for the shared Lambda security group (still consumed by the in-VPC agents Lambda via lambda_security_group_id)"
   type        = string
-}
-
-variable "private_subnet_ids" {
-  description = "Private subnet IDs for Lambda VPC config"
-  type        = list(string)
 }
 
 variable "dynamodb_table_arns" {

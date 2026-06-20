@@ -63,11 +63,6 @@ resource "aws_iam_role_policy_attachment" "neptune_reader_basic" {
   policy_arn = "arn:${local.partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
 }
 
-resource "aws_iam_role_policy_attachment" "neptune_reader_vpc" {
-  role       = aws_iam_role.neptune_reader.name
-  policy_arn = "arn:${local.partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
-}
-
 resource "aws_iam_role_policy" "neptune_reader" {
   name = "graph-access"
   role = aws_iam_role.neptune_reader.id
@@ -98,11 +93,6 @@ resource "aws_iam_role" "neptune_questions" {
 resource "aws_iam_role_policy_attachment" "neptune_questions_basic" {
   role       = aws_iam_role.neptune_questions.name
   policy_arn = "arn:${local.partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
-}
-
-resource "aws_iam_role_policy_attachment" "neptune_questions_vpc" {
-  role       = aws_iam_role.neptune_questions.name
-  policy_arn = "arn:${local.partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
 }
 
 resource "aws_iam_role_policy" "neptune_questions" {
@@ -181,11 +171,6 @@ resource "aws_iam_role" "trackers" {
 resource "aws_iam_role_policy_attachment" "trackers_basic" {
   role       = aws_iam_role.trackers.name
   policy_arn = "arn:${local.partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
-}
-
-resource "aws_iam_role_policy_attachment" "trackers_vpc" {
-  role       = aws_iam_role.trackers.name
-  policy_arn = "arn:${local.partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
 }
 
 resource "aws_iam_role_policy" "trackers" {
@@ -388,11 +373,6 @@ resource "aws_iam_role_policy_attachment" "neptune_artifacts_basic" {
   policy_arn = "arn:${local.partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
 }
 
-resource "aws_iam_role_policy_attachment" "neptune_artifacts_vpc" {
-  role       = aws_iam_role.neptune_artifacts.name
-  policy_arn = "arn:${local.partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
-}
-
 resource "aws_iam_role_policy" "neptune_artifacts" {
   name = "graph-and-artifacts-bucket"
   role = aws_iam_role.neptune_artifacts.id
@@ -449,9 +429,6 @@ module "projects_lambda" {
   create_role = false
   lambda_role = aws_iam_role.neptune_artifacts.arn
 
-  vpc_subnet_ids         = var.private_subnet_ids
-  vpc_security_group_ids = [aws_security_group.lambda.id]
-
   environment_variables = {
     GRAPH_TABLE           = var.graph_table_name
     ENVIRONMENT           = var.environment
@@ -485,9 +462,6 @@ module "users_lambda" {
   create_role = false
   lambda_role = aws_iam_role.neptune_reader.arn
 
-  vpc_subnet_ids         = var.private_subnet_ids
-  vpc_security_group_ids = [aws_security_group.lambda.id]
-
   environment_variables = {
     GRAPH_TABLE          = var.graph_table_name
     ENVIRONMENT          = var.environment
@@ -517,9 +491,6 @@ module "sprints_lambda" {
 
   create_role = false
   lambda_role = aws_iam_role.neptune_reader.arn
-
-  vpc_subnet_ids         = var.private_subnet_ids
-  vpc_security_group_ids = [aws_security_group.lambda.id]
 
   environment_variables = {
     GRAPH_TABLE          = var.graph_table_name
@@ -556,9 +527,6 @@ module "requirements_lambda" {
   create_role = false
   lambda_role = aws_iam_role.neptune_reader.arn
 
-  vpc_subnet_ids         = var.private_subnet_ids
-  vpc_security_group_ids = [aws_security_group.lambda.id]
-
   environment_variables = {
     GRAPH_TABLE          = var.graph_table_name
     ENVIRONMENT          = var.environment
@@ -590,9 +558,6 @@ module "user_stories_lambda" {
   create_role = false
   lambda_role = aws_iam_role.neptune_reader.arn
 
-  vpc_subnet_ids         = var.private_subnet_ids
-  vpc_security_group_ids = [aws_security_group.lambda.id]
-
   environment_variables = {
     GRAPH_TABLE          = var.graph_table_name
     ENVIRONMENT          = var.environment
@@ -622,9 +587,6 @@ module "tasks_lambda" {
 
   create_role = false
   lambda_role = aws_iam_role.neptune_artifacts.arn
-
-  vpc_subnet_ids         = var.private_subnet_ids
-  vpc_security_group_ids = [aws_security_group.lambda.id]
 
   environment_variables = {
     GRAPH_TABLE          = var.graph_table_name
@@ -657,9 +619,6 @@ module "code_files_lambda" {
   create_role = false
   lambda_role = aws_iam_role.neptune_reader.arn
 
-  vpc_subnet_ids         = var.private_subnet_ids
-  vpc_security_group_ids = [aws_security_group.lambda.id]
-
   environment_variables = {
     GRAPH_TABLE          = var.graph_table_name
     ENVIRONMENT          = var.environment
@@ -690,9 +649,6 @@ module "reviews_lambda" {
 
   create_role = false
   lambda_role = aws_iam_role.neptune_reader.arn
-
-  vpc_subnet_ids         = var.private_subnet_ids
-  vpc_security_group_ids = [aws_security_group.lambda.id]
 
   environment_variables = {
     GRAPH_TABLE          = var.graph_table_name
@@ -725,9 +681,6 @@ module "questions_lambda" {
 
   create_role = false
   lambda_role = aws_iam_role.neptune_questions.arn
-
-  vpc_subnet_ids         = var.private_subnet_ids
-  vpc_security_group_ids = [aws_security_group.lambda.id]
 
   environment_variables = {
     GRAPH_TABLE           = var.graph_table_name
@@ -764,9 +717,6 @@ module "sprint_graph_lambda" {
   create_role = false
   lambda_role = aws_iam_role.neptune_reader.arn
 
-  vpc_subnet_ids         = var.private_subnet_ids
-  vpc_security_group_ids = [aws_security_group.lambda.id]
-
   environment_variables = {
     GRAPH_TABLE          = var.graph_table_name
     ENVIRONMENT          = var.environment
@@ -797,9 +747,6 @@ module "general_info_lambda" {
 
   create_role = false
   lambda_role = aws_iam_role.neptune_reader.arn
-
-  vpc_subnet_ids         = var.private_subnet_ids
-  vpc_security_group_ids = [aws_security_group.lambda.id]
 
   environment_variables = {
     GRAPH_TABLE          = var.graph_table_name
@@ -868,9 +815,6 @@ module "trackers_lambda" {
   create_role = false
   lambda_role = aws_iam_role.trackers.arn
 
-  vpc_subnet_ids         = var.private_subnet_ids
-  vpc_security_group_ids = [aws_security_group.lambda.id]
-
   environment_variables = {
     GIT_CONNECTIONS_TABLE     = var.git_connections_table_name
     TRACKER_CONNECTIONS_TABLE = var.tracker_connections_table_name
@@ -907,9 +851,6 @@ module "timeline_events_lambda" {
   create_role = false
   lambda_role = aws_iam_role.neptune_reader.arn
 
-  vpc_subnet_ids         = var.private_subnet_ids
-  vpc_security_group_ids = [aws_security_group.lambda.id]
-
   environment_variables = {
     GRAPH_TABLE          = var.graph_table_name
     ENVIRONMENT          = var.environment
@@ -933,11 +874,6 @@ resource "aws_iam_role" "discussions" {
 resource "aws_iam_role_policy_attachment" "discussions_basic" {
   role       = aws_iam_role.discussions.name
   policy_arn = "arn:${local.partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
-}
-
-resource "aws_iam_role_policy_attachment" "discussions_vpc" {
-  role       = aws_iam_role.discussions.name
-  policy_arn = "arn:${local.partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
 }
 
 resource "aws_iam_role_policy" "discussions" {
@@ -1005,9 +941,6 @@ module "discussions_lambda" {
 
   create_role = false
   lambda_role = aws_iam_role.discussions.arn
-
-  vpc_subnet_ids         = var.private_subnet_ids
-  vpc_security_group_ids = [aws_security_group.lambda.id]
 
   environment_variables = {
     ENVIRONMENT           = var.environment
@@ -1080,9 +1013,6 @@ module "purge_neptune_lambda" {
   create_role = false
   lambda_role = aws_iam_role.neptune_reader.arn
 
-  vpc_subnet_ids         = var.private_subnet_ids
-  vpc_security_group_ids = [aws_security_group.lambda.id]
-
   environment_variables = {
     GRAPH_TABLE          = var.graph_table_name
     ENVIRONMENT          = var.environment
@@ -1116,9 +1046,6 @@ module "migrate_tracker_fields_lambda" {
 
   create_role = false
   lambda_role = aws_iam_role.neptune_reader.arn
-
-  vpc_subnet_ids         = var.private_subnet_ids
-  vpc_security_group_ids = [aws_security_group.lambda.id]
 
   environment_variables = {
     ENVIRONMENT = var.environment
