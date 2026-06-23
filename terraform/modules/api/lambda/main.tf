@@ -795,6 +795,10 @@ module "trackers_lambda" {
     GITHUB_OAUTH_SECRET_NAME  = var.github_oauth_secret_name
     ENVIRONMENT               = var.environment
     CORS_ALLOWED_ORIGINS      = var.cors_allowed_origins
+    # Graph store (Neptune -> DynamoDB migration): trackers reads/writes the
+    # graph via shared/graph-ddb.js (Project lookup, membership check, tracker
+    # binding nodes/edges), which keys off GRAPH_TABLE.
+    GRAPH_TABLE = var.graph_table_name
   }
 }
 
@@ -921,6 +925,10 @@ module "discussions_lambda" {
     CONNECTIONS_TABLE     = var.connections_table_name
     WEBSOCKET_ENDPOINT    = var.websocket_api_endpoint_https
     AGENTS_LAMBDA         = "${var.project_name}-agents-${var.environment}"
+    # Graph store (Neptune -> DynamoDB migration): discussions reads the graph
+    # via shared/graph-ddb.js (fetchProjectIdForSprint / membership checks in
+    # issueRealtimeToken + authorizeSprint), which keys off GRAPH_TABLE.
+    GRAPH_TABLE = var.graph_table_name
     # Takeover-safety invariant: must match `timeout` above; the
     # lambda asserts message-guard pending window (120 s) > this at init.
     LAMBDA_TIMEOUT_SECONDS = "30"
