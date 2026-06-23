@@ -33,6 +33,9 @@ module "agents_lambda" {
     GIT_CONNECTIONS_TABLE     = var.git_connections_table_name
     AGENT_SETTINGS_SSM_PREFIX = "/${var.project_name}/${var.environment}"
     CORS_ALLOWED_ORIGINS      = var.cors_allowed_origins
+    # Graph store (Neptune -> DynamoDB migration): the agents Lambda reads
+    # Project/Sprint nodes via shared/graph-ddb.js, which keys off GRAPH_TABLE.
+    GRAPH_TABLE = var.graph_table_name
     # Server-origin question.answered fanout: the agents lambda pushes the
     # event to sprint-channel WS connections.
     CONNECTIONS_TABLE  = var.connections_table_name

@@ -221,6 +221,7 @@ module "api" {
   cognito_users_lambda_name         = module.lambda.cognito_users_lambda_name
   agent_questions_table_name        = module.dynamodb.agent_questions_table_name
   agent_outputs_table_name          = module.dynamodb.agent_outputs_table_name
+  graph_table_name                  = module.dynamodb.graph_table_name
   agents_lambda_role_arn            = module.lambda.agents_orchestrator_role_arn
   private_subnet_ids                = module.networking.private_subnet_ids
   lambda_security_group_ids         = [module.lambda.lambda_security_group_id]

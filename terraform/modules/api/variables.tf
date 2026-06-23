@@ -178,6 +178,12 @@ variable "agent_outputs_table_name" {
   default     = ""
 }
 
+variable "graph_table_name" {
+  description = "DynamoDB adjacency-list graph table name (read by the agents Lambda's getNode for Project/Sprint lookups)"
+  type        = string
+  default     = ""
+}
+
 variable "cors_allowed_origins" {
   description = "Comma-separated list of allowed CORS origins (e.g. https://d3c2j...cloudfront.net,http://localhost:5173)"
   type        = string
