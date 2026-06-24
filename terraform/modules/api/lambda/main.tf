@@ -418,14 +418,19 @@ module "users_lambda" {
   runtime       = "nodejs24.x"
   timeout       = 30
 
+  # users/index.js is ESM and imports ../shared/*.js (converted in a2ea9bf so
+  # vi.mock works). Like the other ESM lambdas, it MUST be esbuild-bundled — the
+  # raw prefix_in_zip="shared" packaging puts shared at /var/task/shared while
+  # the import `../shared` resolves to /var/shared, crashing at init (502,
+  # ERR_MODULE_NOT_FOUND). The build step bundles ../shared in, removing the
+  # runtime path dependency.
   source_path = [
     {
-      path             = "${path.module}/../../../../lambda/users"
-      npm_requirements = true
-    },
-    {
-      path          = "${path.module}/../../../../lambda/shared"
-      prefix_in_zip = "shared"
+      path = "${path.module}/../../../../lambda/users"
+      commands = [
+        "cd ../.. && npm run build -w users",
+        ":zip lambda/users/.build",
+      ]
     }
   ]
 

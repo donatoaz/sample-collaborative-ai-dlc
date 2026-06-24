@@ -16,6 +16,7 @@
     "lambda/tasks",
     "lambda/timeline-events",
     "lambda/trackers",
+    "lambda/users",
     "lambda/ws-authorizer",
     "lambda/ws-connection",
     "lambda/ws-message"
